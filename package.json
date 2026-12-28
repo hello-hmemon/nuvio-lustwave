@@ -1,0 +1,6 @@
+{
+  "name": "nuvio-lustwave",
+  "version": "0.1.0",
+  "description": "Project workspace for the Nuvio LustWave addon.",
+  "private": true
+}
