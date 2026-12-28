@@ -1,6 +1,6 @@
 # Architecture — Nuvio LustWave
 
-> **Status:** M0 complete (2026-12-28) — all architecture, Stage 1 scope, safety policy, and persistent store decisions finalized. Project foundation configured; **M1 server implementation pending explicit approval.**
+> **Status:** M1 complete (2026-12-29) — **M1 HTTP addon server skeleton and protocol routes are implemented and verified** (`typecheck`, `build`, `38/38` tests, and HTTP smoke check passing). All M0 architecture, safety policy, and persistent store decisions remain finalized. **M2+ functionality (SQLite persistence, full safety classifier/blocklists, real provider adapters, and optional proxy) remains unimplemented.**
 >
 > **Status labels used throughout this document:**
 > - **VERIFIED** — Directly confirmed from local files, official Nuvio release source code, or repository metadata.
@@ -25,6 +25,7 @@
   4. **Metadata** (`GET /meta/{type}/{id}.json`)
   5. **Episodes** (`meta.videos[]` within metadata responses)
   6. **Streams** (`GET /stream/{type}/{id}.json`)
+  - **Operational health endpoint (`VERIFIED`, implemented in M1):** `GET /health` returning `{ status: "ok", version, uptimeSeconds }` (non-Stremio operational endpoint).
 - **Explicitly rejected as primary architecture (`VERIFIED`):** Nuvio Local JS Plugins (`features/plugins` / QuickJS). They expose only `getStreams(tmdbId, mediaType, season, episode)`, provide no catalog/search/metadata/episode hooks, and are disabled (`pluginsEnabled = false`) on PlayStore and AppStore builds.
 - **Note on "Nuvio Mobile Enhanced 1.1.0 beta 12" (`UNKNOWN`):** Official upstream `NuvioMedia/NuvioMobile@1.1.0-beta.12` was verified; any fork-specific modifications beyond upstream remain unverified.
 
@@ -70,7 +71,7 @@ nuvio-lustwave/
 └── reference/       # Git-ignored local reference materials (never imported by src/ or tests/)
 ```
 
-> **Note (`VERIFIED` / `PLANNED`):** Minimal TypeScript project foundation (`tsconfig.json`, `package.json` metadata/scripts, `.env.example`, `data/` ignore rule) was established in M0. The HTTP server entrypoint (e.g., `src/index.ts` / `src/server.ts`) and addon routes remain strictly in **M1** (`PLANNED`, pending explicit approval).
+> **Note (`VERIFIED` / `PLANNED`):** Minimal TypeScript project foundation (`tsconfig.json`, `package.json` metadata/scripts, `.env.example`, `data/` ignore rule) was established in M0. The M1 HTTP addon server skeleton (`src/index.ts`, `src/server.ts`, `src/router.ts`), config validation, structured logging with redaction, graceful keep-alive shutdown, `lw:` syntax boundary, empty provider registry, fail-closed safety stub, and route handlers (`/manifest.json`, `/health`, `/catalog`, `/meta`, `/stream`) are **implemented and verified in M1**. Database persistence (`node:sqlite`), full content-safety classifier/blocklists, real provider adapters, mock/fixture provider, and optional proxy remain deferred to **M2+ (`PLANNED`)**.
 
 ---
 
@@ -302,7 +303,7 @@ Do **not** implement all eight providers up front. Progress strictly in reviewed
 | Milestone | Scope | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- |
 | **M0: Architecture Approval & Foundation** | Review `docs/FEASIBILITY.md` and `docs/ARCHITECTURE.md`; lock all M0 decisions; establish minimal Node.js/TypeScript foundation | `VERIFIED` (complete) | All criteria satisfied: (1) Stage 1 scope approved as documented; (2) fail-closed safety policy approved (`ALLOW` only; `REJECT` and `UNKNOWN` excluded); (3) persistent store locked to Node.js built-in `node:sqlite` (`DatabaseSync`) at `${DATA_DIR}/app.db` with zero external DB deps; (4) M1 boundary preserved (zero server/DB/route/provider/proxy code). |
-| **M1: Server Skeleton & Protocol** | Node.js + TypeScript HTTP addon (`/manifest.json`, `/catalog`, `/meta`, `/stream`), `.env` config, logging, clean build | `PLANNED` | TypeScript compiles cleanly; server starts locally; all routes return valid Nuvio/Stremio JSON with `behaviorHints.adult: true` and `idPrefixes: ["lw:"]`. |
+| **M1: Server Skeleton & Protocol** | Node.js + TypeScript HTTP addon (`/manifest.json`, `/health`, `/catalog`, `/meta`, `/stream`), `.env` config, logging, graceful shutdown, clean build | `VERIFIED` (complete) | TypeScript compiles cleanly (`npm run typecheck`, `npm run build`); `npm test` passes (`38/38`); HTTP smoke passes (`/manifest.json` 200, `/health` 200, `/proxy` 404, graceful shutdown without forced close); manifest exposes `behaviorHints.adult: true` and `idPrefixes: ["lw:"]`; `/proxy` unregistered; deferred M2+ components remain absent. |
 | **M2: Stable IDs & Persistence** | `lw:v1:...` codec, strict ID validator, collision checks, restart-safe persistent store | `PLANNED` | IDs survive server restart identically; malformed/unknown-version IDs return 400/404; collision test fails safely without overwriting; zero URLs/secrets in IDs. |
 | **M3: Content Safety Gate** | Multi-signal fail-closed classifier interface + denylist + enforcement middleware at all 5 boundaries | `PLANNED` | Fixture tests prove `REJECT` and `UNKNOWN` items are excluded from catalog, search, metadata, episodes, and streams; only `ALLOW` passes through. |
 | **M4: Offline Tests & Nuvio Smoke** | Mock fixture provider; unit + protocol contract tests; install in Nuvio Desktop `0.1.45-beta` & Mobile `1.1.0-beta.12` | `PLANNED` | All offline tests pass without network access; manifest installs, catalog/search/meta/episodes/streams render properly in both apps; test playback matrix baseline recorded. |
@@ -310,3 +311,20 @@ Do **not** implement all eight providers up front. Progress strictly in reviewed
 | **M6: Stage 2 Provider Adapter** | Clean-room adapter (if M5 passes) + fixture tests + live playback matrix update | `BLOCKED` (depends on M4 & M5) | Passes safety gate, restart-stable IDs, timeout/circuit-breaker tests, and updates Section 9 matrix with empirical Desktop/Mobile results. |
 | **M7: Optional Hardened Proxy** | Implement SSRF-protected proxy **only if** an approved provider requires it | `PLANNED` (deferred) | Disabled by default; passes SSRF test suite (IPv4/IPv6 private/loopback/link-local, DNS rebinding, redirect revalidation, size cap, MIME allowlist, HMAC token). |
 | **M8: Stage 3 Additional Providers** | Individual evaluation and gated integration of further providers | `BLOCKED` (depends on M6) | Each provider passes its own legal/access, safety, clean-room, and playback review. |
+
+### M1 Closeout Notes & Deferred Hardening Items
+
+- **Completed in M1 (`VERIFIED`):**
+  - HTTP addon server skeleton (`src/index.ts`, `src/server.ts`, `src/router.ts`) with wildcard CORS (no credentials) and security headers across 2xx/4xx/5xx responses.
+  - Implemented route inventory: `GET/HEAD/OPTIONS /manifest.json`, `/health`, `/catalog/:type/:id.json`, `/catalog/:type/:id/:extraArgs.json`, `/meta/:type/:id.json`, and `/stream/:type/:id.json`. `/proxy` and `/proxy/*` remain unregistered (`404`).
+  - `.env` loading and strict config validation (`src/config.ts`), structured NDJSON logging with secret/URL/header redaction (`src/utils/logger.ts`), error normalization (`src/utils/errors.ts`), HTTP/1.1 keep-alive graceful shutdown with exit-code escalation (`src/utils/shutdown.ts`), bind-failure listener cleanup (`bindServer`), minimal `lw:` ID syntax boundary (`src/utils/id-boundary.ts`), empty provider registry stub (`src/providers/index.ts`), and fail-closed `SafetyGate` stub returning `UNKNOWN` (`src/utils/safety-boundary.ts`).
+- **Provisional M1 behavior (to be re-verified in M4):**
+  - `GET /meta/:type/:id.json` returns HTTP `404` (`NOT_FOUND` JSON error envelope) for syntactically valid `lw:` IDs that are missing or not `ALLOW`ed in M1 (`src/metadata/index.ts`). Re-verify expected Nuvio client behavior in M4.
+- **Not implemented in M1 (deferred to M2+):**
+  - SQLite persistence (`node:sqlite` / `DatabaseSync`), `lw:v1:...` codec, and collision handling (M2).
+  - Full multi-signal content-safety classifier, blocklists, and manual denylist (M3).
+  - Mock/fixture provider and Nuvio Desktop/Mobile end-to-end verification (M4).
+  - Real provider adapters (M5/M6/M8) and optional SSRF-hardened proxy (M7).
+- **Deferred hardening items tracked for M2/M3:**
+  - **SW-01:** Double-encoded dot-segment handling in `extractValidatedPathname` (`src/router.ts`) — defense-in-depth item; non-exploitable in M1 (no filesystem access, no double-decoding, and `lw:` ID boundary rejects `%` and `..`).
+  - **SW-02:** Protocol-relative URL (`//...`) rejection in `extractValidatedPathname` (`src/router.ts`) — benign in M1 (`parsed.origin`/`parsed.host` is discarded; only `parsed.pathname` is returned).
