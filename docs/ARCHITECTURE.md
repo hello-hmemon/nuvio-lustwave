@@ -1,6 +1,6 @@
 # Architecture — Nuvio LustWave
 
-> **Status:** Architecture approved (M0, 2026-12-28). Project foundation configured; **M1 server implementation pending explicit approval.**
+> **Status:** M0 complete (2026-12-28) — all architecture, Stage 1 scope, safety policy, and persistent store decisions finalized. Project foundation configured; **M1 server implementation pending explicit approval.**
 >
 > **Status labels used throughout this document:**
 > - **VERIFIED** — Directly confirmed from local files, official Nuvio release source code, or repository metadata.
@@ -164,13 +164,18 @@ Two cases exist depending on whether a provider's upstream identifier can be rec
 
 1. **Reconstructible providers (preferred):** Provider API exposes a stable, immutable native ID (e.g., integer ID or stable slug). If hashed, or if a provider requires an opaque path/slug lookup, store the forward mapping in persistent storage.
 2. **Non-reconstructible providers (hash/merged/multi-mirror IDs):**
-   - **Persistence requirement (`PLANNED`):** Use a lightweight embedded persistent store (e.g., SQLite via a single local file under a configurable `DATA_DIR`, excluded from Git) storing:
-     - `id` (primary key, `lw:v1:...`)
-     - `provider_code`
-     - `native_key` (canonical provider identifier — never secrets/cookies)
-     - `schema_version`
-     - `safety_status` (`ALLOW` / `REJECT` / `UNKNOWN`) + `safety_evaluated_at`
-     - `created_at` / `updated_at`
+   - **Locked M0 persistence decision (`VERIFIED` decision / `PLANNED` implementation):**
+     - **Engine:** SQLite via Node.js built-in **`node:sqlite`** API (using **`DatabaseSync`** initially).
+     - **Database location:** `${DATA_DIR}/app.db` (excluded from Git via `data/` in `.gitignore`).
+     - **Dependencies:** **No** `better-sqlite3`, ORM, or other external database dependency.
+     - **Compatibility caveat (`VERIFIED`):** `node:sqlite` is currently **Stability 1.2 (Release Candidate)** and requires a compatible Node.js runtime (`>=22.13.0` for unflagged usage on 22.x; `>=23.4.0` on 23.x; verified available unflagged locally on Node `v26.13.1`). No database or runtime code is implemented in M0.
+     - **Schema fields (`PLANNED` for M2):**
+       - `id` (primary key, `lw:v1:...`)
+       - `provider_code`
+       - `native_key` (canonical provider identifier — never secrets/cookies)
+       - `schema_version`
+       - `safety_status` (`ALLOW` / `REJECT` / `UNKNOWN`) + `safety_evaluated_at`
+       - `created_at` / `updated_at`
    - Must support atomic writes, restart survival, and optional backup/export.
    - Multi-mirror merged IDs (if introduced later in Stage 3) must use a persistent mapping table linking canonical `lw:v1:m:{mergeKey}` → constituent provider mappings, rather than ephemeral in-memory caches.
 
@@ -278,7 +283,7 @@ Do **not** implement all eight providers up front. Progress strictly in reviewed
 
 - **Environment variables (`.env`, never committed):**
   - `PORT`, `HOST`, `BASE_URL`
-  - `DATA_DIR` (persistent ID mapping & denylist storage; excluded from Git)
+  - `DATA_DIR` (persistent storage directory; SQLite database at `${DATA_DIR}/app.db` via built-in `node:sqlite` / `DatabaseSync`, Stability 1.2 RC, Node.js `>=22.13.0`; excluded from Git)
   - `ENABLED_PROVIDERS` (empty or explicit allowlist)
   - `ENABLE_PROXY` (`false` by default)
   - `PROXY_ALLOWED_HOSTS` (empty by default; explicit allowlist required if proxy enabled)
@@ -296,7 +301,7 @@ Do **not** implement all eight providers up front. Progress strictly in reviewed
 
 | Milestone | Scope | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- |
-| **M0: Architecture Approval & Foundation** | Review `docs/FEASIBILITY.md` and `docs/ARCHITECTURE.md`; establish minimal Node.js/TypeScript foundation | `VERIFIED` (scope approved; persistent store choice still open before M2) | Explicit go-ahead on Stage 1 scope, persistent store choice (pending confirmation before M2), and safety policy. Minimal config (`tsconfig.json`, `.env.example`, `data/` ignore, `package.json`) established with zero M1 routes or provider code. |
+| **M0: Architecture Approval & Foundation** | Review `docs/FEASIBILITY.md` and `docs/ARCHITECTURE.md`; lock all M0 decisions; establish minimal Node.js/TypeScript foundation | `VERIFIED` (complete) | All criteria satisfied: (1) Stage 1 scope approved as documented; (2) fail-closed safety policy approved (`ALLOW` only; `REJECT` and `UNKNOWN` excluded); (3) persistent store locked to Node.js built-in `node:sqlite` (`DatabaseSync`) at `${DATA_DIR}/app.db` with zero external DB deps; (4) M1 boundary preserved (zero server/DB/route/provider/proxy code). |
 | **M1: Server Skeleton & Protocol** | Node.js + TypeScript HTTP addon (`/manifest.json`, `/catalog`, `/meta`, `/stream`), `.env` config, logging, clean build | `PLANNED` | TypeScript compiles cleanly; server starts locally; all routes return valid Nuvio/Stremio JSON with `behaviorHints.adult: true` and `idPrefixes: ["lw:"]`. |
 | **M2: Stable IDs & Persistence** | `lw:v1:...` codec, strict ID validator, collision checks, restart-safe persistent store | `PLANNED` | IDs survive server restart identically; malformed/unknown-version IDs return 400/404; collision test fails safely without overwriting; zero URLs/secrets in IDs. |
 | **M3: Content Safety Gate** | Multi-signal fail-closed classifier interface + denylist + enforcement middleware at all 5 boundaries | `PLANNED` | Fixture tests prove `REJECT` and `UNKNOWN` items are excluded from catalog, search, metadata, episodes, and streams; only `ALLOW` passes through. |

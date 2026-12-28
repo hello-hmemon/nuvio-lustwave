@@ -1,6 +1,6 @@
 # Feasibility Audit — Nuvio LustWave
 
-> **Status:** Audit completed (2026-12-28); architecture revised in Phase 2.1 and approved in M0. Addon server and provider implementation have **not** started (awaiting explicit M1 approval).
+> **Status:** Audit completed (2026-12-28); architecture revised in Phase 2.1 and all **M0** decisions finalized (Stage 1 scope, fail-closed safety policy, and `node:sqlite` persistent store). Addon server, database, and provider implementation have **not** started (awaiting explicit M1 approval).
 >
 > **Evidence & status labels used throughout this document:**
 > - **VERIFIED** — Directly observed in local files, official GitHub source code, release tags, or API responses.
@@ -194,7 +194,7 @@ Nuvio supports **two fundamentally different** extension protocols. Do **not** c
   - **VERIFIED:** `NuvioDesktop 0.1.45-beta` and `NuvioMobile 1.1.0-beta.12` (including PlayStore/AppStore builds) natively support `catalog` (with `search`), `meta` (with `videos`/episodes), `stream` (with `proxyHeaders` and `subtitles`), and `behaviorHints.adult: true`.
   - **Conditions & open gates (see [ARCHITECTURE.md](ARCHITECTURE.md)):**
     1. Hosting an HTTP(S) addon server (localhost/LAN for testing, self-hosted container for ongoing use).
-    2. Strict clean-room implementation (no copied unlicensed code) with deterministic, persistent `lw:v1:` IDs.
+    2. Strict clean-room implementation (no copied unlicensed code) with deterministic, persistent `lw:v1:` IDs backed by Node.js built-in `node:sqlite` (`DatabaseSync`, `${DATA_DIR}/app.db`; Stability 1.2 Release Candidate, Node.js `>=22.13.0`, zero external database packages).
     3. Mandatory fail-closed multi-signal content safety gate applied to catalog, search, metadata, episodes, and streams.
     4. Optional proxy remains **disabled by default** with full SSRF protections before any proxy code is enabled.
     5. Staged provider rollout: Stage 1 mock/protocol skeleton first; Stage 2 independent evaluation of **one** provider (Hentaverse candidate — **not** assumed accessible or permitted); Stage 3 incremental additions only after individual review.

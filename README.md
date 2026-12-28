@@ -12,8 +12,9 @@ Clean-room Node.js + TypeScript Stremio-compatible HTTP addon server workspace f
 
 ## Status
 
-- **Current status:** M0 project foundation complete (architecture approved)
-- **Development status:** Addon server, providers, and proxy are **not implemented yet** (awaiting explicit M1 approval)
+- **Current status:** M0 complete (architecture, Stage 1 scope, safety policy, and `node:sqlite` persistence decision finalized)
+- **Development status:** Addon server, database layer, providers, and proxy are **not implemented yet** (awaiting explicit M1 approval)
+- **Runtime requirement:** Node.js `>=22.13.0` (built-in `node:sqlite` / `DatabaseSync`, Stability 1.2 Release Candidate; verified locally on Node `v26.13.1`)
 
 ## Policy
 
