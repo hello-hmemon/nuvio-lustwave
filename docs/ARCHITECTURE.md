@@ -1,6 +1,6 @@
 # Architecture — Nuvio LustWave
 
-> **Status:** Revised architecture (Phase 2.1, 2026-12-28). **Pending user approval before any implementation begins.**
+> **Status:** Architecture approved (M0, 2026-12-28). Project foundation configured; **M1 server implementation pending explicit approval.**
 >
 > **Status labels used throughout this document:**
 > - **VERIFIED** — Directly confirmed from local files, official Nuvio release source code, or repository metadata.
@@ -70,7 +70,7 @@ nuvio-lustwave/
 └── reference/       # Git-ignored local reference materials (never imported by src/ or tests/)
 ```
 
-> **Note (`PLANNED`):** An HTTP server entrypoint (e.g., `src/index.ts` / `src/server.ts`) and TypeScript build configuration will be added in Stage 1 **after** this architecture is approved.
+> **Note (`VERIFIED` / `PLANNED`):** Minimal TypeScript project foundation (`tsconfig.json`, `package.json` metadata/scripts, `.env.example`, `data/` ignore rule) was established in M0. The HTTP server entrypoint (e.g., `src/index.ts` / `src/server.ts`) and addon routes remain strictly in **M1** (`PLANNED`, pending explicit approval).
 
 ---
 
@@ -296,7 +296,7 @@ Do **not** implement all eight providers up front. Progress strictly in reviewed
 
 | Milestone | Scope | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- |
-| **M0: Architecture Approval** | Review `docs/FEASIBILITY.md` and `docs/ARCHITECTURE.md` | `BLOCKED` (awaiting user approval) | Explicit go-ahead on Stage 1 scope, persistent store choice, and safety policy. |
+| **M0: Architecture Approval & Foundation** | Review `docs/FEASIBILITY.md` and `docs/ARCHITECTURE.md`; establish minimal Node.js/TypeScript foundation | `VERIFIED` (scope approved; persistent store choice still open before M2) | Explicit go-ahead on Stage 1 scope, persistent store choice (pending confirmation before M2), and safety policy. Minimal config (`tsconfig.json`, `.env.example`, `data/` ignore, `package.json`) established with zero M1 routes or provider code. |
 | **M1: Server Skeleton & Protocol** | Node.js + TypeScript HTTP addon (`/manifest.json`, `/catalog`, `/meta`, `/stream`), `.env` config, logging, clean build | `PLANNED` | TypeScript compiles cleanly; server starts locally; all routes return valid Nuvio/Stremio JSON with `behaviorHints.adult: true` and `idPrefixes: ["lw:"]`. |
 | **M2: Stable IDs & Persistence** | `lw:v1:...` codec, strict ID validator, collision checks, restart-safe persistent store | `PLANNED` | IDs survive server restart identically; malformed/unknown-version IDs return 400/404; collision test fails safely without overwriting; zero URLs/secrets in IDs. |
 | **M3: Content Safety Gate** | Multi-signal fail-closed classifier interface + denylist + enforcement middleware at all 5 boundaries | `PLANNED` | Fixture tests prove `REJECT` and `UNKNOWN` items are excluded from catalog, search, metadata, episodes, and streams; only `ALLOW` passes through. |

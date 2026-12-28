@@ -1,6 +1,6 @@
 # Feasibility Audit — Nuvio LustWave
 
-> **Status:** Audit completed (2026-12-28); architecture revised in Phase 2.1. Implementation has **not** started (pending approval).
+> **Status:** Audit completed (2026-12-28); architecture revised in Phase 2.1 and approved in M0. Addon server and provider implementation have **not** started (awaiting explicit M1 approval).
 >
 > **Evidence & status labels used throughout this document:**
 > - **VERIFIED** — Directly observed in local files, official GitHub source code, release tags, or API responses.
