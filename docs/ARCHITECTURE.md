@@ -1,171 +1,307 @@
 # Architecture — Nuvio LustWave
 
-> **Status:** Proposed architecture based on Phase 2 compatibility audit (2026-12-28). **Pending review before any implementation begins.**
+> **Status:** Revised architecture (Phase 2.1, 2026-12-28). **Pending user approval before any implementation begins.**
 >
-> **Evidence labels:**
-> - **VERIFIED FACT** — Directly observed in Nuvio or reference source code.
-> - **INFERENCE** — Design recommendation derived from verified facts.
-> - **UNKNOWN / NOT VERIFIED** — Requires empirical testing in a later phase.
+> **Status labels used throughout this document:**
+> - **VERIFIED** — Directly confirmed from local files, official Nuvio release source code, or repository metadata.
+> - **PLANNED** — Approved architectural or design requirement not yet implemented.
+> - **UNKNOWN** — Not yet empirically tested, live-verified, or source-confirmed.
+> - **BLOCKED** — Cannot proceed until an explicit legal, safety, technical, or approval gate is resolved.
 
 ---
 
-## 1. Architectural Decision
+## 1. Confirmed Architecture Direction
 
-- **Recommended approach (INFERENCE):** Build a **Stremio-compatible HTTP Addon Server** (Node.js + TypeScript/ESM) rather than a Nuvio Local JS Plugin.
-- **Why (VERIFIED FACT):**
-  - Only HTTP addons support all five project goals (`catalog`, `search`, `metadata`, `episodes`, and `streams`) in both `NuvioDesktop 0.1.45-beta` and `NuvioMobile 1.1.0-beta.12`.
-  - HTTP addons work across **all** builds, including PlayStore and AppStore builds where `AppFeaturePolicy.pluginsEnabled` is `false`.
-  - HTTP addons allow custom `idPrefixes` (e.g., `lw:`), removing the TMDB-ID coupling that breaks local JS plugins for niche adult anime.
-  - Server-side execution enables safe per-provider HTTP timeouts, cookie/CSRF session handling (if permitted), circuit breakers, response caching, strict content filtering, and optional stream proxying when players cannot send required headers.
-- **Fallback (not recommended as primary):** A local QuickJS plugin (`getStreams(tmdbId, mediaType, season, episode)`) can only return streams, is disabled on store builds, and lacks catalog/episode discovery.
+- **Primary architecture (`PLANNED`, backed by `VERIFIED` platform constraints):**
+  - **Runtime:** Node.js + TypeScript
+  - **Protocol:** Stremio-compatible HTTP Addon Server
+  - **Identifiers:** Custom versioned `lw:` ID namespace (not coupled to TMDB/IMDb IDs)
+  - **Providers:** Independent, isolated, clean-room provider adapters
+  - **Targets:** `NuvioDesktop 0.1.45-beta` and `NuvioMobile 1.1.0-beta.12` (including PlayStore/AppStore builds)
+- **Required addon surface (`PLANNED`):**
+  1. **Manifest** (`GET /manifest.json`)
+  2. **Catalog** (`GET /catalog/{type}/{catalogId}.json`, pagination/genre extras)
+  3. **Search** (`GET /catalog/{type}/{catalogId}/search={query}.json`)
+  4. **Metadata** (`GET /meta/{type}/{id}.json`)
+  5. **Episodes** (`meta.videos[]` within metadata responses)
+  6. **Streams** (`GET /stream/{type}/{id}.json`)
+- **Explicitly rejected as primary architecture (`VERIFIED`):** Nuvio Local JS Plugins (`features/plugins` / QuickJS). They expose only `getStreams(tmdbId, mediaType, season, episode)`, provide no catalog/search/metadata/episode hooks, and are disabled (`pluginsEnabled = false`) on PlayStore and AppStore builds.
+- **Note on "Nuvio Mobile Enhanced 1.1.0 beta 12" (`UNKNOWN`):** Official upstream `NuvioMedia/NuvioMobile@1.1.0-beta.12` was verified; any fork-specific modifications beyond upstream remain unverified.
 
 ---
 
-## 2. Module Responsibilities
+## 2. Licensing & Clean-Room Development Policy
 
-Aligned with the existing repository layout (no structural changes required):
+- **Reference license status (`VERIFIED` / `BLOCKED` for code reuse):**
+  - `definatelynagato/LustWave` — no license file (`license: null`).
+  - `definatelynagato/LustWave-Sources` — no license file (`license: null`).
+  - `definatelynagato/Unified-Provider` — no license file (`license: null`).
+  - `reference/hentai scraping.zip` — no license file inside the archive.
+- **Mandatory clean-room rules (`PLANNED`):**
+  1. Do **not** copy or adapt implementation code from any unlicensed reference repository or archive.
+  2. Do **not** copy substantial code fragments, regex bundles, or obfuscated endpoint vaults.
+  3. Use reference materials **only** to understand high-level documented behavior and interface expectations.
+  4. Write all server, adapter, utility, and test code independently from scratch.
+  5. Keep `reference/` strictly excluded from Git (`.gitignore`) and separated from `src/` and `tests/`.
+  6. Do **not** treat any upstream provider as legally or technically approved without documented evidence and review.
+- **Ecosystem references (`VERIFIED`):**
+  - `NuvioMedia/NuvioDesktop` and `NuvioMedia/NuvioMobile`: GPL-3.0 (inspected solely for protocol compatibility; no Nuvio source copied into this project).
+  - `tapframe/NuvioStreamsAddon`: MIT (general reference for Stremio-protocol Node.js HTTP addon deployment structure).
+
+---
+
+## 3. Module Responsibilities
+
+Aligned with the existing workspace layout (`VERIFIED`):
 
 ```text
 nuvio-lustwave/
 ├── src/
 │   ├── catalog/     # Manifest catalog definitions, pagination (page size 100), genre & home rows
-│   ├── search/      # Cross-provider search fan-out, query normalization, ranking, deduplication
-│   ├── metadata/    # Series detail aggregation, normalized metadata, poster/background/genres
-│   ├── episodes/    # Episode list normalization, ordering, mapping to internal episode IDs
-│   ├── streams/     # Stream resolution, quality/container sorting, subtitle & proxyHeaders formatting
-│   ├── providers/   # Clean-room provider adapter interface + registry + individual adapters
-│   └── utils/       # HTTP client (timeouts, retries, circuit breaker), URL/ID codecs, content-safety filter, cache, logger
-├── tests/           # Unit & contract tests using recorded fixtures (no live scraping in CI)
-├── docs/            # Audit & architecture documentation
-└── reference/       # Git-ignored local archives and reference materials
+│   ├── search/      # Cross-provider search fan-out, normalization, ranking, deduplication
+│   ├── metadata/    # Metadata aggregation, normalized series details, safe image/text fields
+│   ├── episodes/    # Episode normalization, deterministic ordering, episode ID mapping
+│   ├── streams/     # Stream resolution, compatibility-first sorting, subtitles, optional proxy hints
+│   ├── providers/   # Clean-room adapter contract, provider registry, individually gated adapters
+│   └── utils/       # Safe HTTP client, circuit breaker, stable ID codec, persistence interface,
+│                    # content-safety classifier/gate, proxy SSRF validator, cache, structured logger
+├── tests/           # Offline unit, safety, ID, SSRF, and protocol contract tests (fixture-based)
+├── docs/            # Feasibility audit & architecture specification
+└── reference/       # Git-ignored local reference materials (never imported by src/ or tests/)
 ```
 
-An HTTP entrypoint (e.g., `src/index.ts` or `src/server.ts`, added only once implementation is approved) will expose the Nuvio/Stremio addon routes over HTTP(S).
+> **Note (`PLANNED`):** An HTTP server entrypoint (e.g., `src/index.ts` / `src/server.ts`) and TypeScript build configuration will be added in Stage 1 **after** this architecture is approved.
 
 ---
 
-## 3. Data Flow
+## 4. Data Flow
 
-1. **Registration:** User installs `https://<host>/manifest.json` (or `http://<lan-ip>:<port>/manifest.json` locally) in Nuvio Desktop/Mobile.
-2. **Home / Catalog:** Nuvio requests `GET /catalog/{type}/{catalogId}.json` (optionally with `/skip={n}.json` or `/genre={g}.json`).
-   - `catalog/` queries enabled providers via `providers/`, applies content-safety filtering, deduplicates by normalized key, caches results, and returns `{ metas: [...] }`.
-3. **Search:** Nuvio requests `GET /catalog/{type}/{catalogId}/search={query}.json`.
-   - `search/` fans out with bounded timeouts and a short grace window, filters results, merges mirrors, scores relevance, and returns `{ metas: [...] }`.
-4. **Metadata & Episodes:** Nuvio requests `GET /meta/{type}/{lwId}.json`.
-   - `metadata/` and `episodes/` resolve series details and sorted episode lists, returning `{ meta: { id, type, name, ..., videos: [...] } }`.
-5. **Streams:** Nuvio requests `GET /stream/{type}/{lwEpisodeId}.json`.
-   - `streams/` resolves playable streams from matching provider mirrors, attaches subtitles and `behaviorHints.proxyHeaders` where needed (which automatically marks `notWebReady: true` in Nuvio's `StreamParser.kt`), and returns `{ streams: [...] }`.
-6. **Optional Stream Proxy:** If a client player cannot send required `Referer`/`Origin`/`Cookie` headers or fails CORS/range checks, an optional server route (`/proxy/...`) forwards the stream with allowed headers (strictly host-allowlisted to prevent open-proxy SSRF).
-
----
-
-## 4. Provider Abstraction
-
-Each provider is implemented as an isolated, clean-room adapter conforming to a single interface (defined in design, not yet implemented):
-
-- **Identity:** `id`, `name`, `baseUrl`, `capabilities` (`catalog`, `search`, `detail`, `streams`), `requiresProxy`, `enabledByDefault`.
-- **Operations:**
-  - `getCatalog({ page, genre, signal })` → normalized summary items + pagination indicator.
-  - `search({ query, page, signal })` → normalized summary items.
-  - `getDetail({ ref, signal })` → normalized metadata + ordered episode references.
-  - `getStreams({ episodeRef, signal })` → normalized stream candidates (`url`, `quality`, `container`, `headers`, `subtitles`).
-- **Isolation rules:**
-  - One failing or slow provider never crashes or blocks the whole response.
-  - Providers return **normalized internal models**, never Nuvio/Stremio JSON directly.
-  - All outbound requests pass through the shared HTTP utility (`utils/`).
-  - No provider may bypass DRM, authentication, paywalls, or anti-bot gates.
+1. **Installation:** User registers `https://<host>/manifest.json` (or `http://127.0.0.1:<port>/manifest.json` / LAN URL for local testing) in Nuvio Desktop or Mobile.
+2. **Catalog:** `GET /catalog/{type}/{catalogId}.json` (optional `/skip={n}.json` or `/genre={g}.json`).
+   - Calls enabled providers with bounded timeouts → normalizes items → runs **mandatory Content Safety Gate** → assigns/resolves deterministic `lw:` IDs → deduplicates → caches → returns `{ metas: [...] }`.
+3. **Search:** `GET /catalog/{type}/{catalogId}/search={query}.json`.
+   - Fans out across enabled providers within fan-out budget → normalizes → runs **mandatory Content Safety Gate** → maps deterministic `lw:` IDs → ranks and deduplicates → returns `{ metas: [...] }`.
+4. **Metadata & Episodes:** `GET /meta/{type}/{id}.json`.
+   - Validates `lw:` ID syntax and version → resolves provider mapping (reconstructible or persisted) → fetches detail & episodes → runs **mandatory Content Safety Gate** on series metadata **and** every episode entry → returns `{ meta: { id, type, name, ..., videos: [...] } }`.
+5. **Streams:** `GET /stream/{type}/{episodeId}.json`.
+   - Validates `lw:` episode ID → resolves parent series & episode safety status (**re-checks safety gate; rejects if unverified/blocked**) → resolves stream candidates → ranks by player compatibility → returns `{ streams: [...] }` (with `subtitles` and `behaviorHints.proxyHeaders` when appropriate).
+6. **Optional Proxy (disabled by default):** Only active if explicitly enabled via configuration and only for pre-approved provider origins passing every SSRF guard in Section 7.
 
 ---
 
-## 5. Catalog and Search Design
+## 5. Content Safety Design (`PLANNED` — Fail-Closed)
 
-- **VERIFIED FACT:** Nuvio's `CatalogData.kt` uses `CATALOG_PAGE_SIZE = 100` and supports `genre`, `search`, and `skip` extras. `HomeCatalogParser.kt` requires `id`, `type`, and `name` on each item.
-- **Design (INFERENCE):**
-  - Declare `idPrefixes: ["lw:"]`, `types: ["series"]` (or `["anime"]` — verify Nuvio UI display label before finalizing), and `behaviorHints: { adult: true, configurable: false, p2p: false }` in `manifest.json`.
-  - Expose at least one merged catalog (`lw-latest`) supporting `search`, `skip`, and optional `genre` extras; optionally expose per-source catalogs only after stability is proven.
-  - **Opaque stable IDs:** Encode canonical series keys as `lw:{slug}` (backed by short-lived in-memory/KV ref maps) rather than embedding raw upstream URLs inside URL path segments.
-  - **Content-safety gate:** Run a mandatory allowlist/blocklist filter in `utils/` before returning any item in catalog, search, or metadata responses. Exclude minors and age-ambiguous sexual content unconditionally.
+> **Policy:** Only clearly adult-oriented content may be exposed. Minors and age-ambiguous sexual content are strictly excluded. **No classification or scraping code is implemented in this phase.**
 
----
+### 5.1 Multi-Signal Classification Policy
 
-## 6. Metadata and Episode Handling
+Do **not** rely solely on filename matching or a naive keyword list. Every item must pass a structured multi-signal evaluation producing one of three states:
 
-- **VERIFIED FACT:** `MetaDetailsParser.kt` requires `meta.{id,type,name}` and per-video `{id, title|name}` with optional `season`, `episode`, `released`, `thumbnail`, `overview`, `runtime`, `rating`, `streams`.
-- **Design (INFERENCE):**
-  - Map single-series episodic entries to `season: 1` with numeric `episode` ordering (`1, 2, ...`), or integer-safe fallback for special/OVA numbering.
-  - Format episode IDs deterministically as `lw:{slug}:1:{ep}` (compatible with `buildAddonResourceUrl` path encoding in `AddonTransportUrls.kt`).
-  - Merge metadata across mirrors conservatively: prefer longest non-empty synopsis, first valid poster/background, union of deduplicated allowed genres.
-  - Cache merged details briefly (e.g., 5–15 min TTL) to avoid redundant upstream fetches when users navigate back/forth.
+- **`ALLOW`** — Positively verified as clearly adult-oriented with zero disqualifying signals.
+- **`REJECT`** — Any disqualifying signal present (immediate hard block).
+- **`UNKNOWN`** — Insufficient metadata, missing rating/genre/description signals, conflicting signals, or unparseable tags.
 
----
+**Fail-closed rule:** Both **`REJECT`** and **`UNKNOWN`** are excluded. If classification is uncertain, **reject the item**.
 
-## 7. Stream Resolution
+Evaluation signals required for `ALLOW` (combined, not single-signal):
+1. **Explicit provider/source classification** (adult-designated catalog section, explicit age-rating or adult classification metadata where provided by the source).
+2. **Structured taxonomy signals** (normalized genres, categories, and tags checked against explicit blocklists for minor-related and age-ambiguous terms **and** synonyms/obfuscations/romanizations, plus review of character/setting metadata).
+3. **Title, synopsis, and episode-level metadata** (checked independently across primary title, alternate titles, synopsis, and individual episode titles/descriptions — not just series titles).
+4. **Source trust posture** (providers with missing/unstructured metadata or poor tagging hygiene default to higher rejection thresholds or remain disabled).
+5. **Manual/override denylist** (persistent local blocklist keyed by canonical `lw:` series ID and provider key, taking precedence over automated signals).
 
-- **VERIFIED FACT:** `StreamParser.kt` parses `url`, `name`, `title`, `description`, `subtitles[]` (`url`, `lang`/`language`, `label`/`name`), and `behaviorHints` (`proxyHeaders: { request, response }`, `notWebReady`, `bingeGroup`, `videoSize`, `filename`). Setting `proxyHeaders` automatically sets `notWebReady = true`.
-- **Design (INFERENCE):**
-  - Rank streams by reliability and player compatibility first: HLS (`m3u8`) and MP4 ahead of AV1 DASH (`mpd`) until DASH playback is verified on both Desktop and Mobile.
-  - Return accurate labels including provider alias, resolution, container, and whether proxied.
-  - Emit `behaviorHints.proxyHeaders.request` for direct streams needing `Referer`/`Origin`/`User-Agent`.
-  - Use an optional **allowlisted** proxy route only for streams that require cookies/stateful headers or fail direct playback — **never** expose an unrestricted open proxy.
-  - Validate subtitle format compatibility (`.vtt`/`.srt` preferred over `.ass` where mobile players have partial styling support).
+### 5.2 Mandatory Enforcement Points
 
----
+The Content Safety Gate runs **before** any response is serialized at **every** resource boundary:
 
-## 8. Error Handling, Timeouts, and Resilience
-
-- **VERIFIED FACT:** Nuvio's `OkHttpClient` uses a **60s** timeout on both Desktop and Android addons.
-- **Design (INFERENCE):** Keep addon server response latency well below 60s:
-  - Per-request HTTP timeout: `8–12s` (shortened to `4s` for optional HEAD probes).
-  - Global fan-out budget: `10–15s` with partial-result settlement (return healthy providers immediately when the budget expires).
-  - Per-provider circuit breaker: open after consecutive failures (e.g., 2–3 failures or HTTP 5xx/429/403), cool down with backoff (e.g., 30–60s), and skip while open.
-  - Never retry HTTP 401/403/451/anti-bot challenges; fail cleanly and log structured errors without leaking cookies, tokens, or credentials.
+| Boundary | Enforcement |
+| :--- | :--- |
+| **Catalog** | Filter out `REJECT` and `UNKNOWN` items before pagination/return. |
+| **Search** | Filter out `REJECT` and `UNKNOWN` items; optionally reject prohibited search queries before fanning out to providers. |
+| **Metadata** | Re-evaluate series metadata; return empty/404 if `REJECT` or `UNKNOWN`. |
+| **Episodes** | Evaluate every episode entry independently; omit blocked/uncertain episodes and exclude the series if none remain safe or if series-level check fails. |
+| **Streams** | Verify parent series and episode safety decision (re-check or validated persisted verdict) before calling provider stream resolvers; return `{ streams: [] }` if not `ALLOW`. |
 
 ---
 
-## 9. Configuration and Deployment
+## 6. Stable ID and Persistence Strategy (`PLANNED`)
 
-- **Configuration via `.env` (never committed):**
-  - `PORT`, `HOST`, `BASE_URL` (public or LAN URL for generating proxy links if enabled)
-  - `ENABLED_PROVIDERS` (comma-separated allowlist)
-  - `ENABLE_PROXY` (`false` by default for safety)
+IDs **must** remain deterministic and stable across server restarts and **must not** rely on volatile in-memory maps.
+
+### 6.1 ID Format & Versioning
+
+Use a structured, versioned, URL-safe format under the `lw:` prefix:
+
+- **Series ID:**
+  ```text
+  lw:v1:{providerCode}:{contentKey}
+  ```
+  Example shape (illustrative only): `lw:v1:hv:s_9f86d081884c7d65`
+- **Episode ID:**
+  ```text
+  lw:v1:{providerCode}:{contentKey}:s{season}:e{episode}
+  ```
+  Example shape (illustrative only): `lw:v1:hv:s_9f86d081884c7d65:s1:e1`
+
+Where:
+- `lw` — Addon namespace declared in `manifest.json` (`idPrefixes: ["lw:"]`).
+- `v1` — Schema version tag. Future breaking changes to ID derivation increment to `v2`, allowing dual-read migration without silently invalidating bookmarked/library items.
+- `{providerCode}` — Short, stable ASCII identifier assigned to each approved provider adapter (lowercase `[a-z0-9]`).
+- `{contentKey}` — Deterministic identifier derived from the provider's canonical native content ID (e.g., slug or numeric ID), encoded without raw URLs:
+  - If the native key is already short, ASCII-safe, and free of sensitive data/paths, sanitize or hash it.
+  - Otherwise derive a truncated cryptographic digest (e.g., SHA-256 hex prefix of `"{providerCode}\0{canonicalNativeId}"`, ≥16 hex chars / 64+ bits, configurable up to 24–32 hex chars if corpus size warrants).
+- **Episode relationship:** Episode IDs strictly embed their parent series prefix (`lw:v1:{providerCode}:{contentKey}`) plus integer `s{season}:e{episode}` (with specials/OVAs mapped deterministically, e.g., `s0:e{n}` or documented numbering).
+
+### 6.2 Security & Privacy Rules for IDs
+
+- **Never** embed raw upstream URLs, hostnames, query tokens, session IDs, cookies, or credentials inside `lw:` IDs.
+- Validate IDs strictly against an anchored regex before lookup or decoding; reject malformed IDs, path-traversal tokens, or unknown versions with HTTP 400/404.
+- All IDs must survive `encodeAddonPathSegment()` in Nuvio's `AddonTransportUrls.kt` (`VERIFIED`: safe characters are `a-z`, `A-Z`, `0-9`, `-`, `_`, `.`, `~`; `:` is percent-encoded cleanly).
+
+### 6.3 Persistence & Reconstruction
+
+Two cases exist depending on whether a provider's upstream identifier can be reconstructed from `{contentKey}`:
+
+1. **Reconstructible providers (preferred):** Provider API exposes a stable, immutable native ID (e.g., integer ID or stable slug). If hashed, or if a provider requires an opaque path/slug lookup, store the forward mapping in persistent storage.
+2. **Non-reconstructible providers (hash/merged/multi-mirror IDs):**
+   - **Persistence requirement (`PLANNED`):** Use a lightweight embedded persistent store (e.g., SQLite via a single local file under a configurable `DATA_DIR`, excluded from Git) storing:
+     - `id` (primary key, `lw:v1:...`)
+     - `provider_code`
+     - `native_key` (canonical provider identifier — never secrets/cookies)
+     - `schema_version`
+     - `safety_status` (`ALLOW` / `REJECT` / `UNKNOWN`) + `safety_evaluated_at`
+     - `created_at` / `updated_at`
+   - Must support atomic writes, restart survival, and optional backup/export.
+   - Multi-mirror merged IDs (if introduced later in Stage 3) must use a persistent mapping table linking canonical `lw:v1:m:{mergeKey}` → constituent provider mappings, rather than ephemeral in-memory caches.
+
+### 6.4 Collision Handling
+
+- Normalize `(providerCode, canonicalNativeId)` before hashing or lookup (lowercase provider code, trim whitespace, canonicalize trailing slashes/encoding).
+- Before inserting a new mapping in persistent storage, verify whether `id` already exists:
+  - If `native_key` matches → idempotent reuse.
+  - If `native_key` differs → **hash collision detected**: log an error, refuse silent overwrite, and extend the digest / record a deterministic disambiguation suffix (e.g., persisted collision sequence or full SHA-256 key migration under next ID version).
+- Using ≥24 hex chars (96 bits) or safe sanitized native keys makes accidental collisions negligible while keeping URLs compact.
+
+---
+
+## 7. Proxy Security Design (`PLANNED` — Disabled by Default)
+
+- **Default state:** `ENABLE_PROXY=false`. When disabled, the proxy route **must not be registered** (returns 404).
+- **No arbitrary URL proxying:** The proxy **must never** accept an unvalidated target URL from a client request. Every proxied target must either:
+  1. Be looked up server-side from an opaque, short-lived, signed/HMAC-verified token tied to a resolved stream record, **and**
+  2. Pass every SSRF guard below **on every request and every redirect hop**.
+
+### 7.1 Mandatory SSRF Protections
+
+| Control | Requirement |
+| :--- | :--- |
+| **Host allowlisting** | Explicit per-provider hostname allowlist (exact match or strictly anchored subdomain match). Reject any unlisted host. |
+| **HTTPS-only policy** | Require `https://` for upstream fetches by default. Permit `http://` only via explicit per-host exception documented and approved in config (never implicit). |
+| **IP range rejection** | Reject private, loopback, link-local, multicast, unspecified, carrier-grade NAT, and cloud metadata IPs — covering **IPv4** (`0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `224.0.0.0/4`, `240.0.0.0/4`) and **IPv6** (`::`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`, IPv4-mapped `::ffff:0:0/96` unwrapped and re-checked). |
+| **DNS resolution validation** | Resolve target hostname **before** connecting; validate **every** returned A/AAAA record against the IP rejection list. Pin/connect to the validated IP (with proper TLS SNI / `Host` header) to defeat DNS rebinding (TOCTOU). |
+| **Redirect handling** | Disable automatic redirect following. Enforce a strict max redirect hop limit (e.g., 3–5 hops). |
+| **Post-redirect revalidation** | On every `3xx` response, parse `Location`, resolve relative URLs safely, and **re-run the full scheme, allowlist, DNS resolution, and IP rejection pipeline** before following the next hop. Strip sensitive headers (`Cookie`, `Authorization`) across cross-origin redirects. |
+| **Timeouts** | Strict connection timeout (e.g., 5s), first-byte/header timeout (e.g., 10s), and idle read/total request timeout (e.g., 30s per segment or bounded stream duration). |
+| **Response size limits** | Enforce hard byte caps (e.g., small cap such as 2–5 MiB for playlists/subtitles; configurable ceiling + streaming backpressure for video segments without buffering entire files in memory). |
+| **Content-type allowlist** | Restrict proxied responses to expected media/subtitle MIME types (e.g., `application/vnd.apple.mpegurl`, `application/x-mpegurl`, `application/dash+xml`, `video/mp4`, `video/webm`, `video/mp2t`, `audio/*`, `text/vtt`, `text/plain` only for validated `.srt`/`.ass` paths). Reject `text/html`, `application/javascript`, `image/svg+xml`, etc. |
+| **Header hygiene** | Forward only explicitly allowlisted request/response headers (e.g., `Range`, `Content-Range`, `Content-Type`, `Content-Length`, `Accept-Ranges`). Never leak server environment variables, internal errors, or `Set-Cookie` to clients. |
+| **Abuse protection** | Require rate limiting and short-lived HMAC-signed proxy tokens so third parties cannot abuse the server as an open relay. |
+
+> **Status:** Proxy design is `PLANNED`. Do **not** implement the proxy until a specific approved provider empirically requires it and the SSRF controls above have passing unit tests.
+
+---
+
+## 8. Provider Integration Strategy (`PLANNED` — Staged)
+
+Do **not** implement all eight providers up front. Progress strictly in reviewed stages:
+
+### Stage 1 — Core Server & Protocol Skeleton (`PLANNED`)
+- Implement Node.js + TypeScript Stremio-compatible HTTP addon server exposing `/manifest.json`, `/catalog`, `/meta`, and `/stream`.
+- Implement versioned `lw:` ID codec, persistent mapping interface (with in-memory stub for unit tests + SQLite/file adapter design), and fail-closed Content Safety Gate interface.
+- Provide a **mock/fixture provider** (clearly non-production, synthetic test data) with zero live network access.
+- Write offline unit & contract tests validating every JSON schema against Nuvio's verified parsers (`AddonManifestParser.kt`, `HomeCatalogParser.kt`, `MetaDetailsParser.kt`, `StreamParser.kt`).
+- Verify installation and API round-trips in `NuvioDesktop 0.1.45-beta` and `NuvioMobile 1.1.0-beta.12`.
+
+### Stage 2 — Single-Provider Independent Evaluation (`PLANNED`, currently `UNKNOWN` / pending review)
+- Evaluate **one** provider independently before writing any integration code.
+- **Candidate for first evaluation:** **Hentaverse** (identified in Phase 2 static audit as using a JSON REST API rather than HTML scraping).
+- **Mandatory pre-integration checks (do NOT assume accessible or permitted):**
+  1. Verify live availability and response shape.
+  2. Review applicable terms of service, access rules, robots/rate limits, and legal constraints.
+  3. Confirm no DRM, paywall, login gate, or anti-bot challenge is being bypassed.
+  4. Verify whether metadata supports reliable adult-only classification (fail-closed policy).
+  5. Test clean-room adapter with recorded fixtures first, then opt-in smoke playback.
+
+### Stage 3 — Incremental Provider Additions (`PLANNED`, gated per provider)
+- Evaluate and add remaining providers **one at a time**, only after separate review of licensing/access rules, safety-signal quality, stability, and whether proxying is required.
+- Stateful cookie/CSRF providers (e.g., HStream) remain **deferred** until simpler providers and playback compatibility are proven.
+
+---
+
+## 9. Playback Compatibility Test Matrix
+
+> **Rule:** Do **not** claim playback compatibility until empirically tested on real target builds. Every row below is currently **`UNKNOWN`** pending Stage 1/Stage 2 testing.
+
+| Test Category | Desktop (`NuvioDesktop 0.1.45-beta` / `libmpv`) | Mobile (`NuvioMobile 1.1.0-beta.12` / ExoPlayer or `mpv`) | Notes / What to Verify |
+| :--- | :---: | :---: | :--- |
+| **HLS (`.m3u8`)** | `UNKNOWN` | `UNKNOWN` | Adaptive bitrate switch, seeking, relative segment URLs, VOD end state |
+| **DASH (`.mpd`)** | `UNKNOWN` | `UNKNOWN` | Manifest parsing, audio/video muxing, seeking, non-DRM clear streams |
+| **AV1 codec** | `UNKNOWN` | `UNKNOWN` | Software vs hardware decode, frame drops, CPU/battery usage (MP4 & DASH) |
+| **MP4 (progressive)** | `UNKNOWN` | `UNKNOWN` | HTTP `Range` seeking, start latency, H.264/HEVC/AV1 codecs |
+| **External VTT subtitles** | `UNKNOWN` | `UNKNOWN` | Track discovery, language label, UTF-8, sync, header forwarding |
+| **External ASS subtitles** | `UNKNOWN` | `UNKNOWN` | `libass` / styling parity, fonts, positioning, fallback if unsupported |
+| **`Referer` & `Origin` headers** | `UNKNOWN` | `UNKNOWN` | Delivered directly via `behaviorHints.proxyHeaders.request` on media **and** subtitle requests |
+| **Stream proxy headers** | `UNKNOWN` | `UNKNOWN` | Verify `notWebReady` auto-flag behavior (`VERIFIED` in `StreamParser.kt`) and header forwarding on redirects |
+
+**Additional Desktop/Mobile verification items:**
+- `VERIFIED`: Both platforms support HTTP addons, follow HTTP/HTTPS redirects on `OkHttpClient`, use 60s client timeouts, and lack a persistent `CookieJar`.
+- `VERIFIED`: `StreamParser.kt` accepts `behaviorHints.proxyHeaders.{request,response}` and sets `notWebReady = true` when present.
+- `VERIFIED`: `PlayerEngine.desktop.kt` passes sanitized `sourceHeaders` and subtitle headers to `libmpv`.
+- `UNKNOWN`: Downstream UI behavior for `behaviorHints.adult: true`.
+- `UNKNOWN`: Any fork-specific behavior in "Nuvio Mobile Enhanced 1.1.0 beta 12" vs upstream `NuvioMedia/NuvioMobile@1.1.0-beta.12`.
+
+---
+
+## 10. Error Handling, Timeouts, and Resilience (`PLANNED`)
+
+- **Client timeout reference (`VERIFIED`):** Nuvio's `OkHttpClient` uses a **60s** timeout on both Desktop and Android addons.
+- **Server budgets (`PLANNED`):**
+  - Per-provider HTTP timeout: `8–12s` (HEAD probe if used: `4s`).
+  - Fan-out budget (catalog/search/stream): `10–15s` with partial-result settlement.
+  - Per-provider circuit breaker: open after 2–3 consecutive failures (HTTP 5xx, network timeout, or connection reset); exponential cooldown (e.g., 30s → 60s → 120s).
+  - Do **not** retry HTTP 401/403/451/anti-bot responses; fail cleanly and never attempt bypasses.
+  - Structured logging must redact URLs containing tokens, cookies, authorization headers, and credentials.
+
+---
+
+## 11. Configuration & Deployment (`PLANNED`)
+
+- **Environment variables (`.env`, never committed):**
+  - `PORT`, `HOST`, `BASE_URL`
+  - `DATA_DIR` (persistent ID mapping & denylist storage; excluded from Git)
+  - `ENABLED_PROVIDERS` (empty or explicit allowlist)
+  - `ENABLE_PROXY` (`false` by default)
+  - `PROXY_ALLOWED_HOSTS` (empty by default; explicit allowlist required if proxy enabled)
+  - `PROXY_SIGNING_SECRET` (required only if proxy enabled; never committed)
   - `REQUEST_TIMEOUT_MS`, `FANOUT_BUDGET_MS`, `CACHE_TTL_MS`
   - `LOG_LEVEL`
-- **Deployment options:**
-  1. **Local dev / LAN testing:** Node.js server reachable at `http://<lan-ip>:<port>/manifest.json` (Nuvio Desktop on same host can use `http://127.0.0.1:<port>/manifest.json`).
-  2. **Self-hosted container (recommended):** Docker / Docker Compose on a private VPS or home server behind HTTPS reverse proxy.
-  3. **Cloud PaaS:** Any Node.js host — note that datacenter IPs are more likely to be rate-limited or blocked by upstream sites (**UNKNOWN / NOT VERIFIED** per provider).
-- **Security hardening:** Rate limiting, strict host allowlist if `/proxy` is enabled (blocking RFC-1918/loopback targets to prevent SSRF), minimal CORS headers, no credential logging.
+- **Deployment targets:**
+  1. Localhost / LAN Node.js server for Stage 1 verification.
+  2. Self-hosted Docker container behind an HTTPS reverse proxy for ongoing personal use.
+  3. Cloud PaaS (note: upstream IP blocks/rate limits from datacenter IPs are `UNKNOWN`).
 
 ---
 
-## 10. Desktop / Mobile Compatibility
+## 12. Implementation Roadmap & Acceptance Criteria
 
-| Aspect | Nuvio Desktop `0.1.45-beta` | Nuvio Mobile `1.1.0-beta.12` | Audit Status |
+| Milestone | Scope | Status | Acceptance Criteria |
 | :--- | :--- | :--- | :--- |
-| HTTP Addon manifest/catalog/search/meta/stream | Supported | Supported (all flavors) | **VERIFIED FACT** |
-| Local JS Plugin (`quickjs-kt`) | Enabled (`AppFeaturePolicy.desktop.kt`) | Enabled on Full; **disabled** on PlayStore/AppStore | **VERIFIED FACT** |
-| HTTP `CookieJar` on client | None | None | **VERIFIED FACT** |
-| Redirect following (`OkHttpClient`) | `true` (HTTP & HTTPS) | `true` (HTTP & HTTPS) | **VERIFIED FACT** |
-| `proxyHeaders.request` in player | Passed to `libmpv` (sanitized) | Passed via `PlayerPlaybackNetworking` (Android) | **VERIFIED FACT** |
-| AV1 DASH (`manifest.mpd`) playback | Depends on bundled `libmpv` / decoder | Depends on ExoPlayer / device AV1 support | **UNKNOWN / NOT VERIFIED** |
-| `.ass` external subtitle rendering | Depends on `libmpv` (`libass`) | Depends on player engine / Enhanced fork | **UNKNOWN / NOT VERIFIED** |
-| `behaviorHints.adult` UI gating | Parsed into model | Parsed into model | **UNKNOWN / NOT VERIFIED** |
-| "Enhanced" fork differences | N/A | Upstream verified; fork diffs unverified | **UNKNOWN / NOT VERIFIED** |
-
----
-
-## 11. Testing Strategy
-
-1. **Unit tests (offline, deterministic):**
-   - Title normalization, episode number extraction, deduplication, and mirror merging.
-   - Content-safety allowlist/blocklist enforcement (must reject prohibited/ambiguous items).
-   - Circuit breaker state transitions, timeouts, and partial settlement.
-   - ID encoding/decoding and URL safety (no SSRF or path traversal).
-2. **Adapter contract tests (offline, recorded fixtures):**
-   - Mocked HTTP responses verifying each provider adapter produces valid internal models and fails gracefully on HTTP errors, malformed HTML/JSON, and missing fields.
-   - No live adult-site requests in automated CI.
-3. **Protocol contract tests (against Nuvio parsers' verified schemas):**
-   - Validate JSON responses for `manifest.json`, `/catalog/...`, `/meta/...`, and `/stream/...` against the exact required fields observed in `AddonManifestParser.kt`, `HomeCatalogParser.kt`, `MetaDetailsParser.kt`, and `StreamParser.kt`.
-4. **Manual smoke matrix (post-implementation, opt-in):**
-   - Install locally in **Nuvio Desktop `0.1.45-beta`** and **Nuvio Mobile Enhanced `1.1.0-beta.12`**.
-   - Test catalog load, pagination, search, metadata/episodes, direct MP4, HLS (`m3u8`), DASH (`mpd`), `.vtt`/`.ass` subtitles, and `proxyHeaders` forwarding.
+| **M0: Architecture Approval** | Review `docs/FEASIBILITY.md` and `docs/ARCHITECTURE.md` | `BLOCKED` (awaiting user approval) | Explicit go-ahead on Stage 1 scope, persistent store choice, and safety policy. |
+| **M1: Server Skeleton & Protocol** | Node.js + TypeScript HTTP addon (`/manifest.json`, `/catalog`, `/meta`, `/stream`), `.env` config, logging, clean build | `PLANNED` | TypeScript compiles cleanly; server starts locally; all routes return valid Nuvio/Stremio JSON with `behaviorHints.adult: true` and `idPrefixes: ["lw:"]`. |
+| **M2: Stable IDs & Persistence** | `lw:v1:...` codec, strict ID validator, collision checks, restart-safe persistent store | `PLANNED` | IDs survive server restart identically; malformed/unknown-version IDs return 400/404; collision test fails safely without overwriting; zero URLs/secrets in IDs. |
+| **M3: Content Safety Gate** | Multi-signal fail-closed classifier interface + denylist + enforcement middleware at all 5 boundaries | `PLANNED` | Fixture tests prove `REJECT` and `UNKNOWN` items are excluded from catalog, search, metadata, episodes, and streams; only `ALLOW` passes through. |
+| **M4: Offline Tests & Nuvio Smoke** | Mock fixture provider; unit + protocol contract tests; install in Nuvio Desktop `0.1.45-beta` & Mobile `1.1.0-beta.12` | `PLANNED` | All offline tests pass without network access; manifest installs, catalog/search/meta/episodes/streams render properly in both apps; test playback matrix baseline recorded. |
+| **M5: Stage 2 Provider Audit (Hentaverse)** | Live availability check, ToS/access review, safety-signal evaluation (no scraping bypasses) | `PLANNED` / `UNKNOWN` | Written go/no-go decision backed by evidence before any live adapter code is written. |
+| **M6: Stage 2 Provider Adapter** | Clean-room adapter (if M5 passes) + fixture tests + live playback matrix update | `BLOCKED` (depends on M4 & M5) | Passes safety gate, restart-stable IDs, timeout/circuit-breaker tests, and updates Section 9 matrix with empirical Desktop/Mobile results. |
+| **M7: Optional Hardened Proxy** | Implement SSRF-protected proxy **only if** an approved provider requires it | `PLANNED` (deferred) | Disabled by default; passes SSRF test suite (IPv4/IPv6 private/loopback/link-local, DNS rebinding, redirect revalidation, size cap, MIME allowlist, HMAC token). |
+| **M8: Stage 3 Additional Providers** | Individual evaluation and gated integration of further providers | `BLOCKED` (depends on M6) | Each provider passes its own legal/access, safety, clean-room, and playback review. |

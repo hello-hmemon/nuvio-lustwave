@@ -1,11 +1,13 @@
 # Feasibility Audit — Nuvio LustWave
 
-> **Status:** Audit completed (2026-12-28). Implementation has **not** started.
+> **Status:** Audit completed (2026-12-28); architecture revised in Phase 2.1. Implementation has **not** started (pending approval).
 >
-> **Evidence labels used throughout this document:**
-> - **VERIFIED FACT** — Directly observed in local files, official GitHub source code, release tags, or API responses.
-> - **INFERENCE** — Logical conclusion drawn from verified facts.
-> - **UNKNOWN / NOT VERIFIED** — Not tested live, not accessible, or lacking source evidence.
+> **Evidence & status labels used throughout this document:**
+> - **VERIFIED** — Directly observed in local files, official GitHub source code, release tags, or API responses.
+> - **PLANNED** — Approved design direction or requirement not yet implemented.
+> - **UNKNOWN** — Not tested live, not accessible, or lacking empirical/source evidence.
+> - **BLOCKED** — Cannot proceed until an explicit legal, safety, technical, or approval gate is resolved.
+> - **INFERENCE** — Logical conclusion drawn from verified facts (kept where analytical reasoning is summarized).
 
 ---
 
@@ -42,7 +44,7 @@
   - Cookie / XSRF / CSRF references: `cookie` (7), `Cookie` (6), `XSRF` (3), `CSRF` (1) — used in HStream extraction (`r.headers['set-cookie'] || r.headers['Set-Cookie']`).
   - Media formats referenced: `manifest.mpd` (4), `.m3u8` (5), `.mp4` (3), `.ass` (5).
 - **VERIFIED FACT:** Exported/public functions in `hpack.js`: `getInfo()`, `getHome(opts)`, `popular(opts)`, `search(query, page, opts)`, `getDetail(url)`, `getEpisodes(seriesUrl)`, `getVideoSources(episodeUrl)`.
-- **VERIFIED FACT:** `hpack.test.mjs` cannot execute in this environment due to missing hardcoded Zangetsu paths; tests were **not** run and live site compatibility is **UNKNOWN / NOT VERIFIED**.
+- **VERIFIED:** `hpack.test.mjs` cannot execute in this environment due to missing hardcoded Zangetsu paths; tests were **not** run and live site compatibility is **`UNKNOWN`**.
 
 ### 2.2 Reference GitHub Repositories
 
@@ -163,7 +165,7 @@ Nuvio supports **two fundamentally different** extension protocols. Do **not** c
 
 ## 6. Licensing, Legal, and Content-Safety Concerns
 
-- **VERIFIED FACT (Licensing Blocker):** `LustWave`, `LustWave-Sources`, `Unified-Provider`, and `reference/hentai scraping.zip` contain **no license file** (`license: null`). Under default copyright law, all rights are reserved. **Do not copy or redistribute code from those sources** without explicit permission from the author(s).
+- **VERIFIED (Licensing Blocker — `BLOCKED` for code reuse):** `LustWave`, `LustWave-Sources`, `Unified-Provider`, and `reference/hentai scraping.zip` contain **no license file** (`license: null`). Under default copyright law, all rights are reserved. **Do not copy, adapt, or redistribute code or substantial fragments from those sources.** Reference materials are strictly isolated in `reference/` and may only inform high-level behavior and interfaces. No upstream provider is currently approved legally or technically.
 - **VERIFIED FACT (Ecosystem Licenses):** `NuvioDesktop` and `NuvioMobile` are **GPL-3.0**. `yoruix/nuvio-providers` is **GPL-3.0**. `tapframe/NuvioStreamsAddon` is **MIT**.
 - **VERIFIED FACT (Content Safety):** Project policy requires clearly adult-oriented content only and strict exclusion of minors and age-ambiguous sexual content, plus no bypassing of DRM, authentication, paywalls, or access controls.
 - **INFERENCE (Operational Risk):** Automated scraping of third-party adult sites introduces substantial risk of encountering prohibited/unmoderated tags, unstable domains, anti-bot protections, or copyright/ToS issues. Any implementation must enforce strict tag/content allowlist+blocklist filtering and never bypass anti-bot/access controls.
@@ -187,14 +189,16 @@ Nuvio supports **two fundamentally different** extension protocols. Do **not** c
 
 ### 8.1 Full-Addon Feasibility (Catalog + Search + Metadata + Episodes + Streams)
 
-- **Via Nuvio Local JS Plugin:** **NOT FEASIBLE.** (Platform lacks catalog/search/meta/episode hooks.)
-- **Via Stremio-Compatible HTTP Addon Server:** **CONDITIONALLY FEASIBLE.**
-  - Nuvio Desktop `0.1.45-beta` and Nuvio Mobile `1.1.0-beta.12` (including PlayStore/AppStore builds) natively support `catalog` (with `search`), `meta` (with `videos`/episodes), `stream` (with `proxyHeaders` and `subtitles`), and `behaviorHints.adult: true`.
-  - **Conditions before starting implementation:**
-    1. User accepts running/hosting an HTTP addon server (local Node.js, Docker, or remote host).
-    2. Clean-room implementation (no copied unlicensed code) with strict adult-only content filtering and no DRM/anti-bot bypass.
-    3. Empirical playback verification on Desktop (`libmpv`) and Mobile (ExoPlayer/mpv) for HLS/MP4/DASH, `.ass`/`.vtt` subtitles, and custom headers.
-    4. Live reachability and ToS/legal review for whichever providers are selected.
+- **Via Nuvio Local JS Plugin:** **NOT FEASIBLE (`BLOCKED`).** Platform API is stream-only (`getStreams(tmdbId, ...)`) and disabled on PlayStore/AppStore builds.
+- **Via Stremio-Compatible HTTP Addon Server:** **CONDITIONALLY FEASIBLE — `PLANNED` primary architecture.**
+  - **VERIFIED:** `NuvioDesktop 0.1.45-beta` and `NuvioMobile 1.1.0-beta.12` (including PlayStore/AppStore builds) natively support `catalog` (with `search`), `meta` (with `videos`/episodes), `stream` (with `proxyHeaders` and `subtitles`), and `behaviorHints.adult: true`.
+  - **Conditions & open gates (see [ARCHITECTURE.md](ARCHITECTURE.md)):**
+    1. Hosting an HTTP(S) addon server (localhost/LAN for testing, self-hosted container for ongoing use).
+    2. Strict clean-room implementation (no copied unlicensed code) with deterministic, persistent `lw:v1:` IDs.
+    3. Mandatory fail-closed multi-signal content safety gate applied to catalog, search, metadata, episodes, and streams.
+    4. Optional proxy remains **disabled by default** with full SSRF protections before any proxy code is enabled.
+    5. Staged provider rollout: Stage 1 mock/protocol skeleton first; Stage 2 independent evaluation of **one** provider (Hentaverse candidate — **not** assumed accessible or permitted); Stage 3 incremental additions only after individual review.
+    6. Empirical playback testing on Desktop (`libmpv`) and Mobile (ExoPlayer/mpv) remains **`UNKNOWN`** until executed.
 
 ### 8.2 Stream-Only Fallback Feasibility
 
