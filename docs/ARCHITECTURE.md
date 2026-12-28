@@ -1,6 +1,6 @@
 # Architecture — Nuvio LustWave
 
-> **Status:** M1 complete (2026-12-29) — **M1 HTTP addon server skeleton and protocol routes are implemented and verified** (`typecheck`, `build`, `38/38` tests, and HTTP smoke check passing). All M0 architecture, safety policy, and persistent store decisions remain finalized. **M2+ functionality (SQLite persistence, full safety classifier/blocklists, real provider adapters, and optional proxy) remains unimplemented.**
+> **Status:** M2 complete (2026-12-29) — **M1 HTTP addon server skeleton and M2 stable `lw:v1` ID codec + `node:sqlite` persistence foundation are implemented and verified** (`typecheck`, `build`, `48/48` tests passing). All M0 architecture, safety policy, and persistent store decisions remain finalized. **M3+ functionality (full safety classifier/blocklists, mock/fixture provider & app smoke, real provider adapters, and optional proxy) remains unimplemented.**
 >
 > **Status labels used throughout this document:**
 > - **VERIFIED** — Directly confirmed from local files, official Nuvio release source code, or repository metadata.
@@ -64,6 +64,7 @@ nuvio-lustwave/
 │   ├── episodes/    # Episode normalization, deterministic ordering, episode ID mapping
 │   ├── streams/     # Stream resolution, compatibility-first sorting, subtitles, optional proxy hints
 │   ├── providers/   # Clean-room adapter contract, provider registry, individually gated adapters
+│   ├── db/          # node:sqlite DatabaseSync lifecycle, schema migrations, ID mapping repository
 │   └── utils/       # Safe HTTP client, circuit breaker, stable ID codec, persistence interface,
 │                    # content-safety classifier/gate, proxy SSRF validator, cache, structured logger
 ├── tests/           # Offline unit, safety, ID, SSRF, and protocol contract tests (fixture-based)
@@ -71,7 +72,7 @@ nuvio-lustwave/
 └── reference/       # Git-ignored local reference materials (never imported by src/ or tests/)
 ```
 
-> **Note (`VERIFIED` / `PLANNED`):** Minimal TypeScript project foundation (`tsconfig.json`, `package.json` metadata/scripts, `.env.example`, `data/` ignore rule) was established in M0. The M1 HTTP addon server skeleton (`src/index.ts`, `src/server.ts`, `src/router.ts`), config validation, structured logging with redaction, graceful keep-alive shutdown, `lw:` syntax boundary, empty provider registry, fail-closed safety stub, and route handlers (`/manifest.json`, `/health`, `/catalog`, `/meta`, `/stream`) are **implemented and verified in M1**. Database persistence (`node:sqlite`), full content-safety classifier/blocklists, real provider adapters, mock/fixture provider, and optional proxy remain deferred to **M2+ (`PLANNED`)**.
+> **Note (`VERIFIED` / `PLANNED`):** Minimal TypeScript project foundation (`tsconfig.json`, `package.json` metadata/scripts, `.env.example`, `data/` ignore rule) was established in M0. The M1 HTTP addon server skeleton (`src/index.ts`, `src/server.ts`, `src/router.ts`), config validation, structured logging with redaction, graceful keep-alive shutdown, `lw:` syntax boundary, empty provider registry, fail-closed safety stub, and route handlers (`/manifest.json`, `/health`, `/catalog`, `/meta`, `/stream`) are **implemented and verified in M1**. The M2 stable `lw:v1` ID codec (`src/utils/id-codec.ts`), `node:sqlite` database lifecycle & migration runner (`src/db/database.ts`, `src/db/migrations.ts`), and parameterized `id_mappings` repository with collision refusal (`src/db/id-mapping-repository.ts`) are **implemented and verified in M2**. Full content-safety classifier/blocklists, mock/fixture provider, real provider adapters, and optional proxy remain deferred to **M3+ (`PLANNED`)**.
 
 ---
 
@@ -165,18 +166,21 @@ Two cases exist depending on whether a provider's upstream identifier can be rec
 
 1. **Reconstructible providers (preferred):** Provider API exposes a stable, immutable native ID (e.g., integer ID or stable slug). If hashed, or if a provider requires an opaque path/slug lookup, store the forward mapping in persistent storage.
 2. **Non-reconstructible providers (hash/merged/multi-mirror IDs):**
-   - **Locked M0 persistence decision (`VERIFIED` decision / `PLANNED` implementation):**
-     - **Engine:** SQLite via Node.js built-in **`node:sqlite`** API (using **`DatabaseSync`** initially).
-     - **Database location:** `${DATA_DIR}/app.db` (excluded from Git via `data/` in `.gitignore`).
+   - **Locked M0 persistence decision (`VERIFIED`, implemented in M2):**
+     - **Engine:** SQLite via Node.js built-in **`node:sqlite`** API (using **`DatabaseSync`**).
+     - **Database location:** `${DATA_DIR}/app.db` (excluded from Git via `data/` in `.gitignore`; directory created lazily only when `openDatabase()` runs).
      - **Dependencies:** **No** `better-sqlite3`, ORM, or other external database dependency.
-     - **Compatibility caveat (`VERIFIED`):** `node:sqlite` is currently **Stability 1.2 (Release Candidate)** and requires a compatible Node.js runtime (`>=22.13.0` for unflagged usage on 22.x; `>=23.4.0` on 23.x; verified available unflagged locally on Node `v26.13.1`). No database or runtime code is implemented in M0.
-     - **Schema fields (`PLANNED` for M2):**
-       - `id` (primary key, `lw:v1:...`)
-       - `provider_code`
-       - `native_key` (canonical provider identifier — never secrets/cookies)
-       - `schema_version`
-       - `safety_status` (`ALLOW` / `REJECT` / `UNKNOWN`) + `safety_evaluated_at`
-       - `created_at` / `updated_at`
+     - **Compatibility caveat (`VERIFIED`):** `node:sqlite` is currently **Stability 1.2 (Release Candidate)** and requires a compatible Node.js runtime (`>=22.13.0` for unflagged usage on 22.x; `>=23.4.0` on 23.x; verified available unflagged locally on Node `v26.13.1`, SQLite `3.54.1`).
+     - **Implemented schema (`VERIFIED` in M2, migration `001_initial_id_mappings`):**
+       - `schema_migrations` (`version`, `name`, `applied_at`) — ordered, transactional, refuses downgrade if DB version > supported.
+       - `id_mappings`:
+         - `id` (primary key, `lw:v1:...`)
+         - `provider_code`
+         - `native_key` (canonical provider identifier — URLs/query strings/fragments/control chars rejected)
+         - `schema_version` (`'v1'`)
+         - `safety_status` (`CHECK (safety_status IN ('ALLOW', 'REJECT', 'UNKNOWN'))`, defaults to `'UNKNOWN'`) + `safety_evaluated_at`
+         - `created_at` / `updated_at`
+       - Unique index `idx_id_mappings_provider_native (provider_code, native_key)` and lookup index `idx_id_mappings_provider_version (provider_code, schema_version)`.
    - Must support atomic writes, restart survival, and optional backup/export.
    - Multi-mirror merged IDs (if introduced later in Stage 3) must use a persistent mapping table linking canonical `lw:v1:m:{mergeKey}` → constituent provider mappings, rather than ephemeral in-memory caches.
 
@@ -304,13 +308,25 @@ Do **not** implement all eight providers up front. Progress strictly in reviewed
 | :--- | :--- | :--- | :--- |
 | **M0: Architecture Approval & Foundation** | Review `docs/FEASIBILITY.md` and `docs/ARCHITECTURE.md`; lock all M0 decisions; establish minimal Node.js/TypeScript foundation | `VERIFIED` (complete) | All criteria satisfied: (1) Stage 1 scope approved as documented; (2) fail-closed safety policy approved (`ALLOW` only; `REJECT` and `UNKNOWN` excluded); (3) persistent store locked to Node.js built-in `node:sqlite` (`DatabaseSync`) at `${DATA_DIR}/app.db` with zero external DB deps; (4) M1 boundary preserved (zero server/DB/route/provider/proxy code). |
 | **M1: Server Skeleton & Protocol** | Node.js + TypeScript HTTP addon (`/manifest.json`, `/health`, `/catalog`, `/meta`, `/stream`), `.env` config, logging, graceful shutdown, clean build | `VERIFIED` (complete) | TypeScript compiles cleanly (`npm run typecheck`, `npm run build`); `npm test` passes (`38/38`); HTTP smoke passes (`/manifest.json` 200, `/health` 200, `/proxy` 404, graceful shutdown without forced close); manifest exposes `behaviorHints.adult: true` and `idPrefixes: ["lw:"]`; `/proxy` unregistered; deferred M2+ components remain absent. |
-| **M2: Stable IDs & Persistence** | `lw:v1:...` codec, strict ID validator, collision checks, restart-safe persistent store | `PLANNED` | IDs survive server restart identically; malformed/unknown-version IDs return 400/404; collision test fails safely without overwriting; zero URLs/secrets in IDs. |
+| **M2: Stable IDs & Persistence** | `lw:v1:...` codec, strict ID validator, collision checks, restart-safe persistent store (`node:sqlite` / `DatabaseSync`) | `VERIFIED` (complete) | `id-codec.ts` derives deterministic `lw:v1:{providerCode}:s_{24hex}` series IDs & `:s{season}:e{episode}` episode IDs; malformed IDs return `400 BAD_REQUEST` and unknown versions return `404 UNSUPPORTED_ID_VERSION`; collision and duplicate-native-key writes refuse overwrite with `IdCollisionError`; temp-file restart test preserves IDs identically; parameterized SQL exclusively; `npm run typecheck`, `npm run build`, and `npm test` pass (`48/48`). |
 | **M3: Content Safety Gate** | Multi-signal fail-closed classifier interface + denylist + enforcement middleware at all 5 boundaries | `PLANNED` | Fixture tests prove `REJECT` and `UNKNOWN` items are excluded from catalog, search, metadata, episodes, and streams; only `ALLOW` passes through. |
 | **M4: Offline Tests & Nuvio Smoke** | Mock fixture provider; unit + protocol contract tests; install in Nuvio Desktop `0.1.45-beta` & Mobile `1.1.0-beta.12` | `PLANNED` | All offline tests pass without network access; manifest installs, catalog/search/meta/episodes/streams render properly in both apps; test playback matrix baseline recorded. |
 | **M5: Stage 2 Provider Audit (Hentaverse)** | Live availability check, ToS/access review, safety-signal evaluation (no scraping bypasses) | `PLANNED` / `UNKNOWN` | Written go/no-go decision backed by evidence before any live adapter code is written. |
 | **M6: Stage 2 Provider Adapter** | Clean-room adapter (if M5 passes) + fixture tests + live playback matrix update | `BLOCKED` (depends on M4 & M5) | Passes safety gate, restart-stable IDs, timeout/circuit-breaker tests, and updates Section 9 matrix with empirical Desktop/Mobile results. |
 | **M7: Optional Hardened Proxy** | Implement SSRF-protected proxy **only if** an approved provider requires it | `PLANNED` (deferred) | Disabled by default; passes SSRF test suite (IPv4/IPv6 private/loopback/link-local, DNS rebinding, redirect revalidation, size cap, MIME allowlist, HMAC token). |
 | **M8: Stage 3 Additional Providers** | Individual evaluation and gated integration of further providers | `BLOCKED` (depends on M6) | Each provider passes its own legal/access, safety, clean-room, and playback review. |
+
+### M2 Closeout Notes
+
+- **Completed in M2 (`VERIFIED`):**
+  - `src/utils/id-codec.ts`: deterministic `lw:v1:{providerCode}:s_{24hex}` series IDs (96-bit SHA-256 of `"{providerCode}\0{nativeKey}"`) and `:s{season}:e{episode}` episode IDs (supporting `s0:e{n}` specials); strict `parseAddonId`/`assertValidV1AddonId` returning `400 BAD_REQUEST` for malformed syntax and `404 UNSUPPORTED_ID_VERSION` for unknown versions; rejects URLs, query strings, fragments, and control chars in `nativeKey`.
+  - `src/db/database.ts` & `src/db/migrations.ts`: `node:sqlite` `DatabaseSync` initialization with v22.13-compatible options (`enableForeignKeyConstraints: true`, `enableDoubleQuotedStringLiterals: false`, `allowExtension: false`), WAL/busy_timeout/foreign_keys pragmas, lazy directory creation, safe error wrapping (`DatabaseError`, non-exposed), ordered transactional migrations with rollback and newer-version refusal (`schema_migrations`, `001_initial_id_mappings`).
+  - `src/db/id-mapping-repository.ts`: exclusively parameterized SQLite repository with fail-closed `safety_status` default (`UNKNOWN`), idempotent reuse, primary-key collision and duplicate-native-key refusal (`IdCollisionError` + sanitized error logging), episode-to-parent-series lookup, and `updateSafetyStatus`.
+  - Lifecycle & HTTP boundary wiring: `src/metadata/index.ts` and `src/streams/index.ts` enforce `assertValidV1AddonId`; `src/utils/shutdown.ts` adds optional `onShutdown` hook with failure escalation; `src/index.ts` initializes the DB on startup and closes it on bind failure and graceful shutdown.
+- **Still deferred to M3+:**
+  - Full multi-signal content-safety classifier, blocklists, and manual denylist (M3).
+  - Mock/fixture provider, live repository-backed `/meta` & `/stream` lookups, and Nuvio Desktop/Mobile verification (M4).
+  - Real provider adapters (M5/M6/M8), optional SSRF-hardened proxy (M7), multi-mirror merge mapping table, and SW-01 / SW-02 path hardening.
 
 ### M1 Closeout Notes & Deferred Hardening Items
 

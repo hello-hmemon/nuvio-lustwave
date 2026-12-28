@@ -7,6 +7,7 @@ export interface ShutdownControllerOptions {
   readonly drainTimeoutMs?: number;
   readonly exitFn?: (code: number) => void;
   readonly processTarget?: Pick<NodeJS.Process, "on" | "removeListener">;
+  readonly onShutdown?: () => void | Promise<void>;
 }
 
 export interface ShutdownController {
@@ -21,7 +22,7 @@ const DEFAULT_DRAIN_TIMEOUT_MS = 10_000;
 export function createShutdownController(
   options: ShutdownControllerOptions,
 ): ShutdownController {
-  const { server, logger } = options;
+  const { server, logger, onShutdown } = options;
   const drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
   const exitFn = options.exitFn ?? ((code: number) => process.exit(code));
   const target = options.processTarget ?? process;
@@ -83,12 +84,28 @@ export function createShutdownController(
     exitFn(code);
   }
 
+  async function runOnShutdown(reason: string): Promise<boolean> {
+    if (onShutdown === undefined) {
+      return false;
+    }
+    try {
+      await onShutdown();
+      return false;
+    } catch (error: unknown) {
+      logger.error("shutdown_cleanup_error", { reason, error });
+      return true;
+    }
+  }
+
   async function runShutdown(reason: string): Promise<void> {
     logger.info("shutdown_started", { reason, drainTimeoutMs });
 
     if (!server.listening) {
       cleanupRequestTracking();
-      const finalExitCode = requestedExitCode;
+      const cleanupFailed = await runOnShutdown(reason);
+      const finalExitCode = cleanupFailed
+        ? Math.max(requestedExitCode, 1)
+        : requestedExitCode;
       logger.info("shutdown_completed", { reason, exitCode: finalExitCode });
       finalizeExit(finalExitCode);
       return;
@@ -140,7 +157,9 @@ export function createShutdownController(
       clearTimeout(timer);
     }
 
-    const finalExitCode = forced
+    const cleanupFailed = await runOnShutdown(reason);
+    const hasFailure = forced || cleanupFailed;
+    const finalExitCode = hasFailure
       ? Math.max(requestedExitCode, 1)
       : requestedExitCode;
     logger.info("shutdown_completed", {

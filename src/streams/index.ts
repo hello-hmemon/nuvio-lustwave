@@ -1,6 +1,6 @@
 import type { AddonManifest } from "../manifest.js";
 import { NotFoundError } from "../utils/errors.js";
-import { assertValidAddonId } from "../utils/id-boundary.js";
+import { assertValidV1AddonId } from "../utils/id-codec.js";
 import { isSafetyAllowed, type SafetyGate } from "../utils/safety-boundary.js";
 
 // Aligned with Nuvio StreamParser.kt
@@ -53,8 +53,8 @@ export function handleStreamRequest(
     throw new NotFoundError("Stream type not found.");
   }
 
-  const id = assertValidAddonId(rawId);
-  const decision = safetyGate.evaluate({ boundary: "streams", id });
+  const parsed = assertValidV1AddonId(rawId);
+  const decision = safetyGate.evaluate({ boundary: "streams", id: parsed.id });
   if (!isSafetyAllowed(decision)) {
     return { streams: [] };
   }

@@ -2,6 +2,7 @@ import type http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "./config.js";
+import { openDatabase, type AppDatabase } from "./db/database.js";
 import { ADDON_VERSION, buildManifest } from "./manifest.js";
 import { createAddonServer } from "./server.js";
 import { ConfigError } from "./utils/errors.js";
@@ -113,6 +114,19 @@ async function main(): Promise<void> {
     logger.warn("config_warning", { warning });
   }
 
+  let database: AppDatabase;
+  try {
+    database = openDatabase({ dataDir: config.dataDir });
+  } catch (error: unknown) {
+    logger.error("database_init_failed", { error });
+    process.exitCode = 1;
+    return;
+  }
+
+  logger.info("database_initialized", {
+    schemaVersion: database.getSchemaVersion(),
+  });
+
   const manifest = buildManifest();
   const safetyGate = createFailClosedSafetyGate();
   const { server } = createAddonServer({
@@ -124,6 +138,7 @@ async function main(): Promise<void> {
   const shutdownController = createShutdownController({
     server,
     logger,
+    onShutdown: () => database.close(),
   });
 
   const bound = await bindServer({
@@ -134,6 +149,11 @@ async function main(): Promise<void> {
     logger,
   });
   if (!bound) {
+    try {
+      database.close();
+    } catch (error: unknown) {
+      logger.error("database_close_failed", { error });
+    }
     process.exitCode = 1;
     return;
   }

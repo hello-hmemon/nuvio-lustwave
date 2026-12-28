@@ -71,9 +71,9 @@ export class ValidationError extends AppError {
 }
 
 export class NotFoundError extends AppError {
-  constructor(message = "Resource not found.") {
+  constructor(message = "Resource not found.", code = "NOT_FOUND") {
     super(message, {
-      code: "NOT_FOUND",
+      code,
       httpStatus: 404,
       expose: true,
     });
@@ -113,6 +113,27 @@ export class InternalError extends AppError {
       httpStatus: 500,
       expose: false,
       cause,
+    });
+  }
+}
+
+export class DatabaseError extends AppError {
+  constructor(message = "Database operation failed.", cause?: unknown) {
+    super(message, {
+      code: "DATABASE_ERROR",
+      httpStatus: 500,
+      expose: false,
+      cause,
+    });
+  }
+}
+
+export class IdCollisionError extends AppError {
+  constructor(message = "Identifier collision detected.") {
+    super(message, {
+      code: "ID_COLLISION",
+      httpStatus: 409,
+      expose: false,
     });
   }
 }

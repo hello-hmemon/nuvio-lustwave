@@ -1,7 +1,7 @@
 import type { VideoEntry } from "../episodes/index.js";
 import type { AddonManifest } from "../manifest.js";
 import { NotFoundError } from "../utils/errors.js";
-import { assertValidAddonId } from "../utils/id-boundary.js";
+import { assertValidV1AddonId } from "../utils/id-codec.js";
 import { isSafetyAllowed, type SafetyGate } from "../utils/safety-boundary.js";
 
 // Aligned with Nuvio MetaDetailsParser.kt
@@ -36,8 +36,8 @@ export function handleMetaRequest(
     throw new NotFoundError("Metadata type not found.");
   }
 
-  const id = assertValidAddonId(rawId);
-  const decision = safetyGate.evaluate({ boundary: "metadata", id });
+  const parsed = assertValidV1AddonId(rawId);
+  const decision = safetyGate.evaluate({ boundary: "metadata", id: parsed.id });
   if (!isSafetyAllowed(decision)) {
     // Provisional 404 for missing/unverified metadata in M1 (re-verify in M4).
     throw new NotFoundError("Metadata not found.");

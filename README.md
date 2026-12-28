@@ -12,8 +12,8 @@ Clean-room Node.js + TypeScript Stremio-compatible HTTP addon server workspace f
 
 ## Status
 
-- **Current status:** M1 complete (`2026-12-29`) — the **M1 HTTP addon server skeleton** is implemented and verified (`typecheck`, `build`, `38/38` tests, and HTTP smoke check passing)
-- **Not yet implemented (M2+):** SQLite database persistence (`node:sqlite`), real provider adapters, full content-safety classification/blocklists, and optional stream proxy functionality remain unimplemented
+- **Current status:** M2 complete (`2026-12-29`) — the **M1 HTTP addon server skeleton** and **M2 stable `lw:v1` ID codec + `node:sqlite` persistence foundation** are implemented and verified (`typecheck`, `build`, `48/48` tests passing)
+- **Not yet implemented (M3+):** Full content-safety classification/blocklists, mock/fixture provider & Nuvio app smoke verification, real provider adapters, and optional stream proxy functionality remain unimplemented
 - **Runtime requirement:** Node.js `>=22.13.0` (built-in `node:sqlite` / `DatabaseSync`, Stability 1.2 Release Candidate; verified locally on Node `v26.13.1`)
 
 ## Policy
