@@ -30,6 +30,66 @@ export const MIGRATIONS: readonly Migration[] = [
         ON id_mappings (provider_code, schema_version);
     `,
   },
+  {
+    version: 2,
+    name: "002_safety_denylist",
+    sql: `
+      CREATE TABLE IF NOT EXISTS safety_denylist (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL CHECK (scope IN ('id', 'provider_native')),
+        target_id TEXT,
+        provider_code TEXT,
+        native_key TEXT,
+        reason_code TEXT NOT NULL,
+        note TEXT,
+        active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        removed_at TEXT,
+        CHECK (
+          (scope = 'id' AND target_id IS NOT NULL AND provider_code IS NULL AND native_key IS NULL)
+          OR
+          (scope = 'provider_native' AND target_id IS NULL AND provider_code IS NOT NULL AND native_key IS NOT NULL)
+        )
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_safety_denylist_target_id
+        ON safety_denylist (target_id)
+        WHERE scope = 'id';
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_safety_denylist_provider_native
+        ON safety_denylist (provider_code, native_key)
+        WHERE scope = 'provider_native';
+
+      CREATE INDEX IF NOT EXISTS idx_safety_denylist_active
+        ON safety_denylist (active, scope);
+
+      CREATE TABLE IF NOT EXISTS safety_denylist_audit (
+        audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        denylist_id TEXT NOT NULL REFERENCES safety_denylist(id) ON DELETE RESTRICT,
+        action TEXT NOT NULL CHECK (action IN ('created', 'updated', 'removed', 'restored')),
+        reason_code TEXT NOT NULL,
+        note TEXT,
+        actor TEXT NOT NULL,
+        occurred_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_safety_denylist_audit_entry
+        ON safety_denylist_audit (denylist_id, occurred_at);
+
+      CREATE TRIGGER IF NOT EXISTS trg_safety_denylist_audit_no_update
+      BEFORE UPDATE ON safety_denylist_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'safety_denylist_audit is append-only');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_safety_denylist_audit_no_delete
+      BEFORE DELETE ON safety_denylist_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'safety_denylist_audit is append-only');
+      END;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION =

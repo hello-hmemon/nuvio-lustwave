@@ -87,7 +87,8 @@ export function openDatabase(options: OpenDatabaseOptions = {}): AppDatabase {
     if (!isInMemory) {
       db.exec("PRAGMA journal_mode = WAL;");
     }
-    db.exec("PRAGMA synchronous = NORMAL;");
+    // FULL ensures committed safety_denylist and audit writes survive OS crashes/power loss under WAL.
+    db.exec("PRAGMA synchronous = FULL;");
     db.exec("PRAGMA temp_store = MEMORY;");
 
     applyMigrations(

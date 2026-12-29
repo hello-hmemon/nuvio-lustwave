@@ -1,6 +1,16 @@
+import {
+  checkSearchPreflight,
+  filterCatalogItems,
+  filterSearchItems,
+  type SafetyItemCandidate,
+} from "../safety/enforcers.js";
 import { validateSearchQuery, handleSearchStub } from "../search/index.js";
 import { NotFoundError, ValidationError } from "../utils/errors.js";
-import { isSafetyAllowed, type SafetyGate } from "../utils/safety-boundary.js";
+import {
+  isSafetyAllowed,
+  type SafetyGate,
+  type SafetyEvaluationInput,
+} from "../utils/safety-boundary.js";
 import type { AddonManifest } from "../manifest.js";
 
 export const CATALOG_PAGE_SIZE = 100;
@@ -128,20 +138,37 @@ export function handleCatalogRequest(
   type: string,
   catalogId: string,
   extras?: CatalogExtras,
+  candidates?: readonly SafetyItemCandidate<MetaPreview>[],
+  signals?: Omit<SafetyEvaluationInput, "boundary">,
 ): CatalogResponse {
   if (!isKnownCatalog(manifest, type, catalogId)) {
     throw new NotFoundError("Catalog not found.");
   }
 
   if (extras?.search !== undefined) {
-    const decision = safetyGate.evaluate({ boundary: "search" });
-    if (!isSafetyAllowed(decision)) {
+    // Preflight gates the query fan-out ONLY; it never authorizes returned items.
+    const preflight = checkSearchPreflight(safetyGate, extras.search);
+    if (!preflight.allowedForPreflight) {
       return { metas: [] };
+    }
+    if (candidates !== undefined) {
+      // Every returned item is independently cross-checked against its DTO.
+      return { metas: filterSearchItems(safetyGate, candidates) };
     }
     return handleSearchStub();
   }
 
-  const decision = safetyGate.evaluate({ boundary: "catalog" });
+  if (candidates !== undefined) {
+    // Item-level DTO cross-check at the catalog boundary.
+    return { metas: filterCatalogItems(safetyGate, candidates) };
+  }
+
+  // Providers absent: fail-closed stub with route-level gate evaluation.
+  // Authoritative boundary comes after caller spread.
+  const decision = safetyGate.evaluate({
+    ...(signals ?? {}),
+    boundary: "catalog",
+  });
   if (!isSafetyAllowed(decision)) {
     return { metas: [] };
   }

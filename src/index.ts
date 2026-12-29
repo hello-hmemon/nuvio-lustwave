@@ -3,11 +3,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "./config.js";
 import { openDatabase, type AppDatabase } from "./db/database.js";
+import { createIdMappingRepository } from "./db/id-mapping-repository.js";
+import { createSafetyDenylistRepository } from "./db/safety-denylist-repository.js";
 import { ADDON_VERSION, buildManifest } from "./manifest.js";
+import { createContentSafetyGate } from "./safety/classifier.js";
 import { createAddonServer } from "./server.js";
 import { ConfigError } from "./utils/errors.js";
 import { createLogger, type Logger } from "./utils/logger.js";
-import { createFailClosedSafetyGate } from "./utils/safety-boundary.js";
 import {
   createShutdownController,
   type ShutdownController,
@@ -128,7 +130,14 @@ async function main(): Promise<void> {
   });
 
   const manifest = buildManifest();
-  const safetyGate = createFailClosedSafetyGate();
+  const idMappingRepository = createIdMappingRepository(database, logger);
+  const denylistRepository = createSafetyDenylistRepository(database, logger);
+  const safetyGate = createContentSafetyGate({
+    denylistRepository,
+    idMappingRepository,
+    logger,
+    defaultSourceTrust: "unknown",
+  });
   const { server } = createAddonServer({
     manifest,
     safetyGate,

@@ -270,6 +270,12 @@ export function createIdMappingRepository(
       );
     }
     const nativeKey = normalizeNativeKey(input.nativeKey);
+    const derivedId = buildSeriesId(providerCode, nativeKey);
+    if (parsed.id !== derivedId) {
+      throw new ValidationError(
+        "Identifier does not match its provider code and native key.",
+      );
+    }
     const safetyStatus = assertSafetyStatus(input.safetyStatus ?? "UNKNOWN");
     const safetyEvaluatedAt = normalizeTimestamp(input.safetyEvaluatedAt, null);
 

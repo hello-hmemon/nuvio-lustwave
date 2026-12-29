@@ -3,6 +3,7 @@ import {
   parseCatalogExtraArgs,
 } from "./catalog/index.js";
 import type { AddonManifest } from "./manifest.js";
+import { handleEpisodesRequest } from "./episodes/index.js";
 import { handleMetaRequest } from "./metadata/index.js";
 import { handleStreamRequest } from "./streams/index.js";
 import {
@@ -23,6 +24,7 @@ const CATALOG_BASE_PATH_REGEX = /^\/catalog\/([^/]+)\/([^/]+)\.json$/;
 const CATALOG_EXTRAS_PATH_REGEX = /^\/catalog\/([^/]+)\/([^/]+)\/([^/]+)\.json$/;
 const META_PATH_REGEX = /^\/meta\/([^/]+)\/([^/]+)\.json$/;
 const STREAM_PATH_REGEX = /^\/stream\/([^/]+)\/([^/]+)\.json$/;
+const EPISODES_PATH_REGEX = /^\/episodes\/([^/]+)\/([^/]+)\.json$/;
 
 export type RouteMatch =
   | {
@@ -55,6 +57,12 @@ export type RouteMatch =
   | {
       readonly kind: "stream";
       readonly template: "/stream/:type/:id.json";
+      readonly rawType: string;
+      readonly rawId: string;
+    }
+  | {
+      readonly kind: "episodes";
+      readonly template: "/episodes/:type/:id.json";
       readonly rawType: string;
       readonly rawId: string;
     };
@@ -191,6 +199,20 @@ export function matchRoute(pathname: string): RouteMatch | undefined {
     }
   }
 
+  const episodesMatch = EPISODES_PATH_REGEX.exec(pathname);
+  if (episodesMatch !== null) {
+    const rawType = episodesMatch[1];
+    const rawId = episodesMatch[2];
+    if (rawType !== undefined && rawId !== undefined) {
+      return {
+        kind: "episodes",
+        template: "/episodes/:type/:id.json",
+        rawType,
+        rawId,
+      };
+    }
+  }
+
   return undefined;
 }
 
@@ -273,6 +295,18 @@ export function dispatchRoute(
       const type = decodePathSegment(match.rawType, "stream type");
       const id = decodePathSegment(match.rawId, "stream id");
       const body = handleStreamRequest(
+        context.manifest,
+        context.safetyGate,
+        type,
+        id,
+      );
+      return { status: 200, body };
+    }
+
+    case "episodes": {
+      const type = decodePathSegment(match.rawType, "episodes type");
+      const id = decodePathSegment(match.rawId, "episodes id");
+      const body = handleEpisodesRequest(
         context.manifest,
         context.safetyGate,
         type,

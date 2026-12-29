@@ -1,7 +1,12 @@
 import type { AddonManifest } from "../manifest.js";
 import { NotFoundError } from "../utils/errors.js";
 import { assertValidV1AddonId } from "../utils/id-codec.js";
-import { isSafetyAllowed, type SafetyGate } from "../utils/safety-boundary.js";
+import { filterStreams } from "../safety/enforcers.js";
+import {
+  isSafetyAllowed,
+  type SafetyEvaluationInput,
+  type SafetyGate,
+} from "../utils/safety-boundary.js";
 
 // Aligned with Nuvio StreamParser.kt
 export interface SubtitleItem {
@@ -48,13 +53,39 @@ export function handleStreamRequest(
   safetyGate: SafetyGate,
   type: string,
   rawId: string,
+  signals?: Omit<SafetyEvaluationInput, "boundary" | "id" | "parentSeriesId">,
+  streams?: readonly StreamItem[],
 ): StreamResponse {
   if (!manifest.types.includes(type)) {
     throw new NotFoundError("Stream type not found.");
   }
 
   const parsed = assertValidV1AddonId(rawId);
-  const decision = safetyGate.evaluate({ boundary: "streams", id: parsed.id });
+  const parentSeriesId =
+    parsed.kind === "episode" ? parsed.seriesId : parsed.id;
+
+  if (streams !== undefined) {
+    // DTO-level enforcement: parent series AND episode safety must both pass
+    // via evaluateStreamAccess (identity integrity + gate evaluation).
+    return {
+      streams: filterStreams(
+        safetyGate,
+        rawId,
+        streams,
+        signals?.seriesSignals,
+        signals?.episode,
+      ),
+    };
+  }
+
+  // Providers absent: fail-closed stub with route-level gate evaluation.
+  // Authoritative boundary/id/parentSeriesId come after caller spread.
+  const decision = safetyGate.evaluate({
+    ...(signals ?? {}),
+    boundary: "streams",
+    id: parsed.id,
+    parentSeriesId,
+  });
   if (!isSafetyAllowed(decision)) {
     return { streams: [] };
   }
