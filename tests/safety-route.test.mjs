@@ -13,12 +13,40 @@ import { handleStreamRequest } from "../dist/streams/index.js";
 import { handleEpisodesRequest } from "../dist/episodes/index.js";
 import { checkSearchPreflight } from "../dist/safety/enforcers.js";
 import { createContentSafetyGate } from "../dist/safety/classifier.js";
+import { createSafetyGateWithHostAuthority } from "../dist/safety/classifier-test-authority.js";
 import { NotFoundError } from "../dist/utils/errors.js";
 import { buildSeriesId, buildEpisodeId } from "../dist/utils/id-codec.js";
 import {
   createFailClosedSafetyGate,
   isSafetyAllowed,
 } from "../dist/utils/safety-boundary.js";
+
+const TEST_DIRECT_APPROVAL = Object.freeze({
+  providerCode: "hv",
+  operation: "catalog",
+  endpointId: "test-items",
+  auditRef: "AUDIT-TEST-DIRECT-1",
+  verifiedAt: "2026-12-30T00:00:00.000Z",
+});
+
+function createApprovedGate(operation = "catalog") {
+  const approval = Object.freeze({
+    ...TEST_DIRECT_APPROVAL,
+    operation,
+  });
+  return createSafetyGateWithHostAuthority({
+    resolveDirectEvidenceApproval: (providerCode, op, endpointId) =>
+      providerCode === approval.providerCode &&
+      op === approval.operation &&
+      endpointId === approval.endpointId
+        ? approval
+        : undefined,
+  }).forOperation({
+    providerCode: approval.providerCode,
+    operation,
+    endpointId: approval.endpointId,
+  });
+}
 
 function makeSignals(nativeKey, overrides = {}) {
   const seriesId = buildSeriesId("hv", nativeKey);
@@ -103,7 +131,7 @@ test("all five boundaries fail closed at route level without provider data", () 
 });
 
 test("catalog handler filters REJECT/UNKNOWN DTO candidates, keeps ALLOW", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedGate();
   const safeId = buildSeriesId("hv", "safe-a");
   const rejectId = buildSeriesId("hv", "reject-a");
   const safeSignals = makeSignals("safe-a");
@@ -124,7 +152,7 @@ test("catalog handler filters REJECT/UNKNOWN DTO candidates, keeps ALLOW", () =>
 });
 
 test("search preflight gates fan-out only; never authorizes returned items", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedGate("search");
   const safeId = buildSeriesId("hv", "safe-b");
   const safeSignals = makeSignals("safe-b");
 
@@ -161,7 +189,7 @@ test("search preflight gates fan-out only; never authorizes returned items", () 
 });
 
 test("stream handler enforces parent series + episode access before returning streams", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedGate("streams");
   const nativeKey = "stream-series";
   const seriesId = buildSeriesId("hv", nativeKey);
   const epId = buildEpisodeId("hv", nativeKey, 1, 1);
@@ -198,13 +226,25 @@ test("stream handler enforces parent series + episode access before returning st
     [],
   );
 
-  // Missing episode metadata fails closed
+  // Balanced Policy v1.1: episode text is optional when exact episode ID is valid
   assert.deepEqual(
     handleStreamRequest(
       manifest,
       gate,
       "series",
       epId,
+      { seriesSignals: safeSignals },
+      streams,
+    ).streams,
+    streams,
+  );
+  // Series-only stream IDs fail closed
+  assert.deepEqual(
+    handleStreamRequest(
+      manifest,
+      gate,
+      "series",
+      seriesId,
       { seriesSignals: safeSignals },
       streams,
     ).streams,
@@ -233,7 +273,7 @@ test("stream handler enforces parent series + episode access before returning st
 });
 
 test("episodes handler filters unsafe episodes and excludes series on parent failure", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedGate("episodes");
   const nativeKey = "ep-series";
   const seriesId = buildSeriesId("hv", nativeKey);
   const epId = buildEpisodeId("hv", nativeKey, 1, 1);

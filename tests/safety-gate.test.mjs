@@ -7,6 +7,7 @@ import { createSafetyDenylistRepository } from "../dist/db/safety-denylist-repos
 import { buildManifest } from "../dist/manifest.js";
 import { handleMetaRequest } from "../dist/metadata/index.js";
 import { createContentSafetyGate } from "../dist/safety/classifier.js";
+import { createSafetyGateWithHostAuthority } from "../dist/safety/classifier-test-authority.js";
 import {
   checkSearchPreflight,
   evaluateMetadataItem,
@@ -27,6 +28,60 @@ import {
   createFailClosedSafetyGate,
   isSafetyAllowed,
 } from "../dist/utils/safety-boundary.js";
+
+const TEST_DIRECT_APPROVAL = Object.freeze({
+  providerCode: "hv",
+  endpointId: "test-items",
+  auditRef: "AUDIT-TEST-DIRECT-1",
+  verifiedAt: "2026-12-30T00:00:00.000Z",
+});
+
+function createApprovedTestGate(options = {}) {
+  const authority = createSafetyGateWithHostAuthority({
+    resolveDirectEvidenceApproval: (providerCode, operation, endpointId) => {
+      if (
+        providerCode === TEST_DIRECT_APPROVAL.providerCode &&
+        endpointId === TEST_DIRECT_APPROVAL.endpointId
+      ) {
+        return Object.freeze({
+          ...TEST_DIRECT_APPROVAL,
+          operation,
+        });
+      }
+      return undefined;
+    },
+    ...options,
+  });
+  const byOp = new Map();
+  const getGate = (boundary) => {
+    const op =
+      boundary === "catalog" ||
+      boundary === "search" ||
+      boundary === "metadata" ||
+      boundary === "episodes" ||
+      boundary === "streams"
+        ? boundary
+        : "metadata";
+    let gate = byOp.get(op);
+    if (gate === undefined) {
+      gate = authority.forOperation({
+        providerCode: TEST_DIRECT_APPROVAL.providerCode,
+        operation: op,
+        endpointId: TEST_DIRECT_APPROVAL.endpointId,
+      });
+      byOp.set(op, gate);
+    }
+    return gate;
+  };
+  return {
+    evaluate(input) {
+      return getGate(input?.boundary).evaluate(input);
+    },
+    evaluateDetailed(input) {
+      return getGate(input?.boundary).evaluateDetailed(input);
+    },
+  };
+}
 
 function makeCleanAdultSignals(seriesId, overrides = {}) {
   return {
@@ -69,7 +124,7 @@ function createLogBuffer() {
 }
 
 test("clean verified adult item with complete metadata evaluates to ALLOW; false-positive words pass", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedTestGate();
   const seriesId = buildSeriesId("hv", "clean-adult-series");
   const base = makeCleanAdultSignals(seriesId, {
     text: {
@@ -88,11 +143,11 @@ test("clean verified adult item with complete metadata evaluates to ALLOW; false
   });
   assert.equal(result.decision, "ALLOW");
   assert.equal(isSafetyAllowed(result.decision), true);
-  assert.ok(result.reasonCodes.includes("verified_adult_allow"));
+  assert.ok(result.reasonCodes.includes("direct_adult_evidence_allow"));
 });
 
 test("verified_adult alone is NEVER sufficient; missing signals and untrusted posture return UNKNOWN", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedTestGate();
   const seriesId = buildSeriesId("hv", "incomplete");
 
   // Only trustLevel set, missing everything else
@@ -117,7 +172,7 @@ test("verified_adult alone is NEVER sufficient; missing signals and untrusted po
     "UNKNOWN",
   );
 
-  // Missing taxonomy
+  // Balanced Policy v1.1: missing optional taxonomy alone does NOT block eligible content
   assert.equal(
     gate.evaluate({
       boundary: "catalog",
@@ -126,10 +181,10 @@ test("verified_adult alone is NEVER sufficient; missing signals and untrusted po
         taxonomy: { genres: [], tags: [] },
       }),
     }),
-    "UNKNOWN",
+    "ALLOW",
   );
 
-  // Missing title
+  // Missing title MUST still return UNKNOWN
   assert.equal(
     gate.evaluate({
       boundary: "catalog",
@@ -141,7 +196,7 @@ test("verified_adult alone is NEVER sufficient; missing signals and untrusted po
     "UNKNOWN",
   );
 
-  // Standard trust requires synopsis (verified_adult allows without synopsis only if rest complete)
+  // Balanced Policy v1.1: standard trust without synopsis does NOT block eligible content
   assert.equal(
     gate.evaluate({
       boundary: "catalog",
@@ -150,7 +205,7 @@ test("verified_adult alone is NEVER sufficient; missing signals and untrusted po
         text: { title: "Office After Hours", synopsis: undefined },
       }),
     }),
-    "UNKNOWN",
+    "ALLOW",
   );
   assert.equal(
     gate.evaluate({
@@ -298,7 +353,7 @@ test("manual denylist overrides automated ALLOW and DB failure returns UNKNOWN (
   const db = openDatabase({ dbPath: ":memory:" });
   const idRepo = createIdMappingRepository(db);
   const denyRepo = createSafetyDenylistRepository(db);
-  const gate = createContentSafetyGate({
+  const gate = createApprovedTestGate({
     denylistRepository: denyRepo,
     idMappingRepository: idRepo,
   });
@@ -341,7 +396,7 @@ test("manual denylist overrides automated ALLOW and DB failure returns UNKNOWN (
 });
 
 test("all five enforcement boundaries exclude REJECT and UNKNOWN independently", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedTestGate();
   const safeId = buildSeriesId("hv", "safe-1");
   const rejectId = buildSeriesId("hv", "reject-1");
   const unknownId = buildSeriesId("hv", "unknown-1");
@@ -403,14 +458,15 @@ test("all five enforcement boundaries exclude REJECT and UNKNOWN independently",
   // 4. Episodes (partial filtering, parent failure, zero safe episodes)
   const ep1 = { id: buildEpisodeId("hv", "safe-1", 1, 1), title: "After Hours" };
   const ep2 = { id: buildEpisodeId("hv", "safe-1", 1, 2), title: "t.e.e.n night" };
-  const ep3 = { id: buildEpisodeId("hv", "safe-1", 1, 3) }; // missing title/name -> UNKNOWN
+  // Balanced Policy v1.1: valid episode identity with omitted text inherits eligible parent
+  const ep3 = { id: buildEpisodeId("hv", "safe-1", 1, 3) };
 
   const epResult = filterSafeEpisodes(gate, safeId, safeSignals, [ep1, ep2, ep3]);
   assert.equal(epResult.allowed, true);
-  assert.deepEqual(epResult.videos, [ep1]);
+  assert.deepEqual(epResult.videos, [ep1, ep3]);
 
   // Zero safe episodes excludes series
-  const allBadEp = filterSafeEpisodes(gate, safeId, safeSignals, [ep2, ep3]);
+  const allBadEp = filterSafeEpisodes(gate, safeId, safeSignals, [ep2]);
   assert.equal(allBadEp.allowed, false);
   assert.deepEqual(allBadEp.videos, []);
 
@@ -430,9 +486,14 @@ test("all five enforcement boundaries exclude REJECT and UNKNOWN independently",
     }),
     sampleStreams,
   );
-  // Missing episode metadata fails closed on streams
+  // Balanced Policy v1.1: episode text is optional when exact episode ID is valid
   assert.deepEqual(
     filterStreams(gate, safeEpId, sampleStreams, safeSignals, undefined),
+    sampleStreams,
+  );
+  // Series-only stream IDs fail closed (UNKNOWN)
+  assert.deepEqual(
+    filterStreams(gate, safeId, sampleStreams, safeSignals, undefined),
     [],
   );
   // Bad episode title blocks streams even if parent is safe
@@ -528,7 +589,7 @@ test("security regressions: mismatched parent/series IDs, spoofed nativeKey/prov
   try {
     const idRepo = createIdMappingRepository(db);
     const denyRepo = createSafetyDenylistRepository(db);
-    const gate = createContentSafetyGate({
+    const gate = createApprovedTestGate({
       denylistRepository: denyRepo,
       idMappingRepository: idRepo,
       logger,
@@ -748,7 +809,7 @@ test("security regressions: mismatched parent/series IDs, spoofed nativeKey/prov
 });
 
 test("final hardening regressions: effective trust synopsis, malformed genres, and direct episode ID mismatch", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedTestGate();
   const seriesId = buildSeriesId("hv", "trust-series");
   const otherSeriesId = buildSeriesId("hv", "other-trust-series");
   const ep1 = buildEpisodeId("hv", "trust-series", 1, 1);
@@ -772,19 +833,18 @@ test("final hardening regressions: effective trust synopsis, malformed genres, a
     text: { title: "Midnight Lounge", synopsis: "An adult drama among colleagues." },
   });
 
-  // 1. Exact reported scenario: nested verified_adult (no synopsis) + outer standard -> UNKNOWN
-  const downgradedNoSynopsis = gate.evaluateDetailed({
-    boundary: "streams",
-    id: ep1,
-    parentSeriesId: seriesId,
-    source: { providerCode: "hv", trustLevel: "standard" },
-    seriesSignals: verifiedNoSynopsis,
-    episode: { id: ep1, title: "After Hours" },
-  });
-  assert.equal(downgradedNoSynopsis.decision, "UNKNOWN");
-  assert.ok(downgradedNoSynopsis.reasonCodes.includes("missing_metadata"));
-
-  // Reverse: nested standard (no synopsis) + outer verified_adult -> UNKNOWN
+  // 1. Balanced Policy v1.1: missing synopsis does NOT block either verified_adult or standard
+  assert.equal(
+    gate.evaluate({
+      boundary: "streams",
+      id: ep1,
+      parentSeriesId: seriesId,
+      source: { providerCode: "hv", trustLevel: "standard" },
+      seriesSignals: verifiedNoSynopsis,
+      episode: { id: ep1, title: "After Hours" },
+    }),
+    "ALLOW",
+  );
   assert.equal(
     gate.evaluate({
       boundary: "streams",
@@ -794,7 +854,7 @@ test("final hardening regressions: effective trust synopsis, malformed genres, a
       seriesSignals: standardNoSynopsis,
       episode: { id: ep1, title: "After Hours" },
     }),
-    "UNKNOWN",
+    "ALLOW",
   );
 
   // Both combinations WITH valid synopsis -> ALLOW
@@ -888,7 +948,7 @@ test("ZCode audit regressions: H1, M1-M7, and L1-L4", () => {
   try {
     const idRepo = createIdMappingRepository(db);
     const denyRepo = createSafetyDenylistRepository(db);
-    const gate = createContentSafetyGate({
+    const gate = createApprovedTestGate({
       denylistRepository: denyRepo,
       idMappingRepository: idRepo,
     });
@@ -1080,7 +1140,8 @@ test("ZCode audit regressions: H1, M1-M7, and L1-L4", () => {
     ]);
     assert.deepEqual(badSearchDto, []);
 
-    // M7: Emoji/punctuation-only synopsis fails standard trust completeness
+    // M7 (Balanced Policy v1.1): optional synopsis is no longer required for standard trust;
+    // benign non-lexical strings pass while prohibited text inside synopsis still REJECTs.
     for (const nonLexical of ["🔥🔥🔥", "... --- !!!", "123456", "ok"]) {
       assert.equal(
         gate.evaluate({
@@ -1090,8 +1151,8 @@ test("ZCode audit regressions: H1, M1-M7, and L1-L4", () => {
             text: { title: "Office Drama", synopsis: nonLexical },
           }),
         }),
-        "UNKNOWN",
-        `expected UNKNOWN for non-lexical synopsis "${nonLexical}"`,
+        "ALLOW",
+        `expected ALLOW for optional non-lexical synopsis "${nonLexical}"`,
       );
     }
 
@@ -1388,7 +1449,7 @@ test("ZCode audit regressions: H1, M1-M7, and L1-L4", () => {
 });
 
 test("M3 final remediation #4: H2 split-word phrases, Low residuals, homoglyphs, and contextual youth combinations", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedTestGate();
   const seriesId = buildSeriesId("hv", "remediation-4");
   const epId = buildEpisodeId("hv", "remediation-4", 1, 1);
 

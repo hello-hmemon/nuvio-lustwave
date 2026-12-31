@@ -310,6 +310,18 @@ export function filterSafeEpisodes(
     id: seriesId,
   };
 
+  // Caller-supplied sourceScope / directEvidenceApproval are never accepted or forwarded.
+  if (
+    seriesSignals.sourceScope !== undefined ||
+    seriesSignals.directEvidenceApproval !== undefined
+  ) {
+    return {
+      allowed: false,
+      parentDecision: "UNKNOWN",
+      videos: [],
+    };
+  }
+
   const parentDecision = safetyGate.evaluate({
     boundary: "metadata",
     id: seriesId,
@@ -390,7 +402,8 @@ export function filterSafeEpisodes(
   };
 }
 
-// Boundary 5: Streams — verifies parent series AND episode safety before allowing streams.
+// Boundary 5: Streams — requires an exact episode ID (both season and episode coordinates)
+// and verifies parent series AND episode safety before allowing streams.
 export function evaluateStreamAccess(
   safetyGate: SafetyGate,
   rawId: string,
@@ -404,10 +417,14 @@ export function evaluateStreamAccess(
     return { allowed: false, decision: "UNKNOWN" };
   }
 
-  const parentSeriesId =
-    parsed.kind === "episode" ? parsed.seriesId : parsed.id;
+  // Balanced Policy v1.1: series-only stream IDs are unsupported and fail closed.
+  if (parsed.kind !== "episode") {
+    return { allowed: false, decision: "UNKNOWN" };
+  }
 
-  // Reject malformed or mismatched parent series / episode IDs in caller-supplied signals.
+  const parentSeriesId = parsed.seriesId;
+
+  // Reject malformed or mismatched parent series / episode IDs or coordinates.
   if (seriesSignals !== undefined && !isPlainRecord(seriesSignals)) {
     return { allowed: false, decision: "UNKNOWN" };
   }
@@ -425,6 +442,28 @@ export function evaluateStreamAccess(
     episodeSignals !== undefined &&
     episodeSignals.id !== undefined &&
     episodeSignals.id !== parsed.id
+  ) {
+    return { allowed: false, decision: "UNKNOWN" };
+  }
+  if (
+    episodeSignals !== undefined &&
+    episodeSignals.season !== undefined &&
+    episodeSignals.season !== parsed.season
+  ) {
+    return { allowed: false, decision: "UNKNOWN" };
+  }
+  if (
+    episodeSignals !== undefined &&
+    episodeSignals.episode !== undefined &&
+    episodeSignals.episode !== parsed.episode
+  ) {
+    return { allowed: false, decision: "UNKNOWN" };
+  }
+
+  if (
+    seriesSignals !== undefined &&
+    (seriesSignals.sourceScope !== undefined ||
+      seriesSignals.directEvidenceApproval !== undefined)
   ) {
     return { allowed: false, decision: "UNKNOWN" };
   }

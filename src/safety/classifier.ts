@@ -12,17 +12,23 @@ import {
   normalizeProviderCode,
   parseAddonId,
 } from "../utils/id-codec.js";
+import { isValidOpaqueAuditRef } from "../utils/audit-ref.js";
 import type { Logger } from "../utils/logger.js";
 import type {
   ContentSafetyGate,
+  EligibilityBasis,
+  EvidenceOrigin,
+  LogicalOperation,
   SafetyBoundary,
   SafetyDecision,
+  SafetyDirectEvidenceApproval,
   SafetyEvaluationInput,
   SafetyEvaluationResult,
   SafetyProviderFlags,
   SafetyReasonCode,
   SafetySeriesSignals,
   SafetySourceInfo,
+  SafetySourceScopeEvidence,
   SafetyTaxonomyInput,
   SafetyTextInput,
   SourceTrustLevel,
@@ -66,30 +72,32 @@ const TRUST_RANK: Readonly<Record<SourceTrustLevel, number>> = {
 };
 
 const SAFE_LOG_PROVIDER_CODE_REGEX = /^[a-z0-9]{1,32}$/;
+const SCOPE_CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+const MAX_SCOPE_TOKEN_LENGTH = 128;
 
-const LEXICAL_LETTER_REGEX = /\p{L}/gu;
-const MIN_SYNOPSIS_LETTERS = 3;
-
-function hasLexicalSynopsisContent(normalizedCanonical: string): boolean {
-  const letters = normalizedCanonical.match(LEXICAL_LETTER_REGEX);
-  return letters !== null && letters.length >= MIN_SYNOPSIS_LETTERS;
+function isValidExactScopeToken(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= MAX_SCOPE_TOKEN_LENGTH &&
+    value === value.trim() &&
+    !SCOPE_CONTROL_CHAR_REGEX.test(value)
+  );
 }
 
-function hasValidNonEmptySynopsis(text: SafetyTextInput | undefined): boolean {
-  if (!isPlainRecord(text)) {
-    return false;
-  }
-  const typedText = text as SafetyTextInput;
-  for (const field of [typedText.synopsis, typedText.description]) {
-    if (field === undefined) {
-      continue;
-    }
-    const normalized = normalizeTextForSafety(field, MAX_TEXT_FIELD_LENGTH);
-    if (normalized.ok && hasLexicalSynopsisContent(normalized.canonical)) {
-      return true;
-    }
-  }
-  return false;
+function isValidIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 64 &&
+    value === value.trim() &&
+    !SCOPE_CONTROL_CHAR_REGEX.test(value) &&
+    !Number.isNaN(Date.parse(value))
+  );
+}
+
+function readOwnProperty(record: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
 function moreRestrictiveTrust(
@@ -113,11 +121,160 @@ const VALID_BOUNDARIES = new Set<SafetyBoundary>([
   "streams",
 ]);
 
+const VALID_OPERATIONS = new Set<LogicalOperation>([
+  "catalog",
+  "search",
+  "metadata",
+  "episodes",
+  "streams",
+]);
+
+export type AuditedSourceScopeResolver = (
+  providerCode: string,
+  operation: LogicalOperation,
+  endpointId: string,
+  categoryId: string | null,
+) => SafetySourceScopeEvidence | undefined;
+
+export type DirectEvidenceApprovalResolver = (
+  providerCode: string,
+  operation: LogicalOperation,
+  endpointId: string,
+) => SafetyDirectEvidenceApproval | undefined;
+
 export interface ContentSafetyGateOptions {
   readonly denylistRepository?: SafetyDenylistRepository;
   readonly idMappingRepository?: IdMappingRepository;
   readonly logger?: Logger;
   readonly defaultSourceTrust?: SourceTrustLevel;
+  // Host-owned policy resolvers (wired to ProviderTrustPolicy in Phase 5).
+  // NEVER used by the public SafetyGate returned from createContentSafetyGate().
+  // Only invoked live inside createHostBoundSafetyAuthority().forOperation(hostOp),
+  // bound to a frozen closure-owned host operation context.
+  readonly resolveAuditedSourceScope?: AuditedSourceScopeResolver;
+  readonly resolveDirectEvidenceApproval?: DirectEvidenceApprovalResolver;
+}
+
+export interface HostOperationContext {
+  readonly providerCode: string;
+  readonly operation: LogicalOperation;
+  readonly endpointId: string;
+  readonly categoryId?: string | null;
+}
+
+export interface HostEvaluationProvenance {
+  readonly operation: LogicalOperation;
+  readonly eligibilityBasis: EligibilityBasis;
+  readonly evidenceOrigin: EvidenceOrigin;
+  readonly sourceScopeRef: string | null;
+  readonly approvalRef: string | null;
+  readonly trustLevelSnapshot: SourceTrustLevel;
+}
+
+export interface HostBoundEvaluationOutcome {
+  readonly result: SafetyEvaluationResult;
+  readonly provenance: HostEvaluationProvenance | null;
+}
+
+export interface HostBoundSafetyEvaluator extends ContentSafetyGate {
+  evaluateDetailedWithProvenance(input: SafetyEvaluationInput): HostBoundEvaluationOutcome;
+}
+
+export interface HostAuthorizedSafetyGate {
+  readonly safetyGate: ContentSafetyGate;
+  readonly forOperation: (hostOp: HostOperationContext) => HostBoundSafetyEvaluator;
+}
+
+const ALLOWED_HOST_OP_KEYS: ReadonlySet<string> = new Set([
+  "providerCode",
+  "operation",
+  "endpointId",
+  "categoryId",
+]);
+
+interface BoundHostOperationContext {
+  readonly valid: true;
+  readonly providerCode: string;
+  readonly operation: LogicalOperation;
+  readonly endpointId: string;
+  readonly categoryId: string | null;
+}
+
+interface InvalidHostOperationContext {
+  readonly valid: false;
+}
+
+type ParsedHostOperationContext =
+  | BoundHostOperationContext
+  | InvalidHostOperationContext;
+
+function isPlainClosedObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+// Validate once, reject accessors/getters and extra/symbol keys, and copy
+// normalized primitive strings into a frozen closure-owned context object.
+// The original caller object is never read again.
+function parseHostOperationContext(raw: unknown): ParsedHostOperationContext {
+  if (!isPlainClosedObject(raw)) {
+    return { valid: false };
+  }
+  const ownKeys = Reflect.ownKeys(raw);
+  const values: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const key of ownKeys) {
+    if (typeof key !== "string" || !ALLOWED_HOST_OP_KEYS.has(key)) {
+      return { valid: false };
+    }
+    const desc = Object.getOwnPropertyDescriptor(raw, key);
+    if (desc === undefined || !Object.hasOwn(desc, "value")) {
+      return { valid: false };
+    }
+    values[key] = desc.value;
+  }
+
+  const rawProviderCode = values["providerCode"];
+  const rawOperation = values["operation"];
+  const rawEndpointId = values["endpointId"];
+  const rawCategoryId = values["categoryId"];
+
+  if (typeof rawProviderCode !== "string") {
+    return { valid: false };
+  }
+  let providerCode: string;
+  try {
+    providerCode = normalizeProviderCode(rawProviderCode);
+  } catch {
+    return { valid: false };
+  }
+
+  if (typeof rawOperation !== "string" || !VALID_OPERATIONS.has(rawOperation as LogicalOperation)) {
+    return { valid: false };
+  }
+  const operation = rawOperation as LogicalOperation;
+
+  if (!isValidExactScopeToken(rawEndpointId)) {
+    return { valid: false };
+  }
+
+  let categoryId: string | null = null;
+  if (rawCategoryId !== undefined && rawCategoryId !== null) {
+    if (!isValidExactScopeToken(rawCategoryId)) {
+      return { valid: false };
+    }
+    categoryId = rawCategoryId;
+  }
+
+  return Object.freeze({
+    valid: true as const,
+    providerCode,
+    operation,
+    endpointId: rawEndpointId,
+    categoryId,
+  });
 }
 
 interface EvaluationAccumulator {
@@ -857,21 +1014,280 @@ function checkDenylistAndPersistedStatus(
   }
 }
 
+interface ValidatedSourceScope {
+  readonly providerCode: string;
+  readonly endpointId: string;
+  readonly categoryId: string | null;
+  readonly operation: LogicalOperation;
+  readonly classification: "adult_only";
+  readonly auditRef: string;
+  readonly verifiedAt: string;
+}
+
+interface ValidatedDirectEvidenceApproval {
+  readonly providerCode: string;
+  readonly endpointId: string;
+  readonly operation: LogicalOperation;
+  readonly auditRef: string;
+  readonly verifiedAt: string;
+}
+
+function parseSourceScopeShape(raw: unknown): ValidatedSourceScope | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  const rawProvider = readOwnProperty(raw, "providerCode");
+  const endpointId = readOwnProperty(raw, "endpointId");
+  const categoryId = readOwnProperty(raw, "categoryId");
+  const operation = readOwnProperty(raw, "operation");
+  const classification = readOwnProperty(raw, "classification");
+  const auditRef = readOwnProperty(raw, "auditRef");
+  const verifiedAt = readOwnProperty(raw, "verifiedAt");
+
+  if (
+    typeof rawProvider !== "string" ||
+    !isValidExactScopeToken(endpointId) ||
+    !(categoryId === null || isValidExactScopeToken(categoryId)) ||
+    typeof operation !== "string" ||
+    !VALID_OPERATIONS.has(operation as LogicalOperation) ||
+    classification !== "adult_only" ||
+    !isValidOpaqueAuditRef(auditRef) ||
+    !isValidIsoTimestamp(verifiedAt)
+  ) {
+    return undefined;
+  }
+  let providerCode: string;
+  try {
+    providerCode = normalizeProviderCode(rawProvider);
+  } catch {
+    return undefined;
+  }
+  if (rawProvider !== providerCode) {
+    return undefined;
+  }
+  return {
+    providerCode,
+    endpointId,
+    categoryId,
+    operation: operation as LogicalOperation,
+    classification,
+    auditRef,
+    verifiedAt,
+  };
+}
+
+function parseDirectEvidenceApprovalShape(
+  raw: unknown,
+): ValidatedDirectEvidenceApproval | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  const rawProvider = readOwnProperty(raw, "providerCode");
+  const endpointId = readOwnProperty(raw, "endpointId");
+  const operation = readOwnProperty(raw, "operation");
+  const auditRef = readOwnProperty(raw, "auditRef");
+  const verifiedAt = readOwnProperty(raw, "verifiedAt");
+
+  if (
+    typeof rawProvider !== "string" ||
+    !isValidExactScopeToken(endpointId) ||
+    typeof operation !== "string" ||
+    !VALID_OPERATIONS.has(operation as LogicalOperation) ||
+    !isValidOpaqueAuditRef(auditRef) ||
+    !isValidIsoTimestamp(verifiedAt)
+  ) {
+    return undefined;
+  }
+  let providerCode: string;
+  try {
+    providerCode = normalizeProviderCode(rawProvider);
+  } catch {
+    return undefined;
+  }
+  if (rawProvider !== providerCode) {
+    return undefined;
+  }
+  return {
+    providerCode,
+    endpointId,
+    operation: operation as LogicalOperation,
+    auditRef,
+    verifiedAt,
+  };
+}
+
+interface HostBoundEvidenceResult {
+  readonly hasValidAuditedSourceScope: boolean;
+  readonly sourceScopeRef: string | null;
+  readonly directEvidenceApproved: boolean;
+  readonly approvalRef: string | null;
+}
+
+function rejectCallerSuppliedEvidence(
+  sourceScope: unknown,
+  directEvidenceApproval: unknown,
+  acc: EvaluationAccumulator,
+): void {
+  if (sourceScope !== undefined) {
+    markUnknown(acc, "source_scope_mismatch", "CALLER_SOURCE_SCOPE_FORBIDDEN");
+  }
+  if (directEvidenceApproval !== undefined) {
+    markUnknown(
+      acc,
+      "direct_evidence_unapproved",
+      "CALLER_DIRECT_APPROVAL_FORBIDDEN",
+    );
+  }
+}
+
+function resolveHostBoundEvidence(
+  hostContext: ParsedHostOperationContext | null,
+  idCtx: ParsedIdContext,
+  options: ContentSafetyGateOptions,
+  acc: EvaluationAccumulator,
+): HostBoundEvidenceResult {
+  // Public SafetyGate (hostContext === null) NEVER invokes host resolvers.
+  if (hostContext === null) {
+    return {
+      hasValidAuditedSourceScope: false,
+      sourceScopeRef: null,
+      directEvidenceApproved: false,
+      approvalRef: null,
+    };
+  }
+  if (!hostContext.valid) {
+    markUnknown(acc, "source_scope_mismatch", "HOST_OPERATION_CONTEXT_INVALID");
+    return {
+      hasValidAuditedSourceScope: false,
+      sourceScopeRef: null,
+      directEvidenceApproved: false,
+      approvalRef: null,
+    };
+  }
+  if (idCtx.providerCode === undefined) {
+    return {
+      hasValidAuditedSourceScope: false,
+      sourceScopeRef: null,
+      directEvidenceApproved: false,
+      approvalRef: null,
+    };
+  }
+  if (idCtx.providerCode !== hostContext.providerCode) {
+    markUnknown(acc, "source_scope_mismatch", "HOST_PROVIDER_MISMATCH");
+    return {
+      hasValidAuditedSourceScope: false,
+      sourceScopeRef: null,
+      directEvidenceApproved: false,
+      approvalRef: null,
+    };
+  }
+
+  let hasValidAuditedSourceScope = false;
+  let sourceScopeRef: string | null = null;
+  if (options.resolveAuditedSourceScope !== undefined) {
+    let resolvedRaw: SafetySourceScopeEvidence | undefined;
+    let resolverFailed = false;
+    try {
+      resolvedRaw = options.resolveAuditedSourceScope(
+        hostContext.providerCode,
+        hostContext.operation,
+        hostContext.endpointId,
+        hostContext.categoryId,
+      );
+    } catch {
+      resolverFailed = true;
+      markUnknown(acc, "source_scope_mismatch", "SOURCE_SCOPE_RESOLVER_ERROR");
+    }
+    if (!resolverFailed && resolvedRaw !== undefined) {
+      const resolved = parseSourceScopeShape(resolvedRaw);
+      if (
+        resolved === undefined ||
+        resolved.providerCode !== hostContext.providerCode ||
+        resolved.operation !== hostContext.operation ||
+        resolved.endpointId !== hostContext.endpointId ||
+        resolved.categoryId !== hostContext.categoryId
+      ) {
+        markUnknown(acc, "source_scope_mismatch", "SOURCE_SCOPE_MISMATCH");
+      } else {
+        hasValidAuditedSourceScope = true;
+        sourceScopeRef = resolved.auditRef;
+      }
+    }
+  }
+
+  let directEvidenceApproved = false;
+  let approvalRef: string | null = null;
+  if (options.resolveDirectEvidenceApproval !== undefined) {
+    let resolvedRaw: SafetyDirectEvidenceApproval | undefined;
+    let resolverFailed = false;
+    try {
+      resolvedRaw = options.resolveDirectEvidenceApproval(
+        hostContext.providerCode,
+        hostContext.operation,
+        hostContext.endpointId,
+      );
+    } catch {
+      resolverFailed = true;
+      markUnknown(
+        acc,
+        "direct_evidence_unapproved",
+        "DIRECT_APPROVAL_RESOLVER_ERROR",
+      );
+    }
+    if (!resolverFailed && resolvedRaw !== undefined) {
+      const resolved = parseDirectEvidenceApprovalShape(resolvedRaw);
+      if (
+        resolved === undefined ||
+        resolved.providerCode !== hostContext.providerCode ||
+        resolved.operation !== hostContext.operation ||
+        resolved.endpointId !== hostContext.endpointId
+      ) {
+        markUnknown(
+          acc,
+          "direct_evidence_unapproved",
+          "DIRECT_APPROVAL_MISMATCH",
+        );
+      } else {
+        directEvidenceApproved = true;
+        approvalRef = resolved.auditRef;
+      }
+    }
+  }
+
+  return {
+    hasValidAuditedSourceScope,
+    sourceScopeRef,
+    directEvidenceApproved,
+    approvalRef,
+  };
+}
+
 interface ProviderFlagResult {
   readonly hasPositiveAdultSignal: boolean;
+  readonly hasDirectAdultClaim: boolean;
   readonly hasAdultContext: boolean;
 }
 
 function evaluateProviderFlags(
   flags: SafetyProviderFlags | undefined,
+  hasValidAuditedSourceScope: boolean,
+  directEvidenceApproved: boolean,
   acc: EvaluationAccumulator,
 ): ProviderFlagResult {
   if (flags === undefined) {
-    return { hasPositiveAdultSignal: false, hasAdultContext: false };
+    return {
+      hasPositiveAdultSignal: false,
+      hasDirectAdultClaim: false,
+      hasAdultContext: hasValidAuditedSourceScope,
+    };
   }
   if (!isPlainRecord(flags)) {
     markUnknown(acc, "malformed_input");
-    return { hasPositiveAdultSignal: false, hasAdultContext: false };
+    return {
+      hasPositiveAdultSignal: false,
+      hasDirectAdultClaim: false,
+      hasAdultContext: hasValidAuditedSourceScope,
+    };
   }
 
   const { isAdult, isAdultCatalog, ageRating } = flags;
@@ -881,7 +1297,11 @@ function evaluateProviderFlags(
     (ageRating !== undefined && typeof ageRating !== "string")
   ) {
     markUnknown(acc, "malformed_input");
-    return { hasPositiveAdultSignal: false, hasAdultContext: false };
+    return {
+      hasPositiveAdultSignal: false,
+      hasDirectAdultClaim: false,
+      hasAdultContext: hasValidAuditedSourceScope,
+    };
   }
 
   let ratingIsAdult = false;
@@ -919,33 +1339,39 @@ function evaluateProviderFlags(
 
   const anyAdultTrue = isAdult === true || isAdultCatalog === true || ratingIsAdult;
   const anyAdultFalse = isAdult === false || isAdultCatalog === false;
+  const effectiveAdultClaim = anyAdultTrue || hasValidAuditedSourceScope;
 
-  // Child/general rating paired with adult signal -> hard REJECT.
-  if (ratingIsChildOrGeneral && anyAdultTrue) {
+  // Child/general rating paired with adult signal or adult source scope -> hard REJECT.
+  if (ratingIsChildOrGeneral && effectiveAdultClaim) {
     markReject(acc, "conflicting_child_rating", "RATING_CHILD_ADULT_CONFLICT");
   }
 
   // Contradictory explicit flags or non-adult conflict rating -> UNKNOWN.
-  if (anyAdultTrue && (anyAdultFalse || ratingIsNonAdultConflict)) {
+  if (effectiveAdultClaim && (anyAdultFalse || ratingIsNonAdultConflict)) {
     markUnknown(acc, "conflicting_provider_flags", "PROVIDER_FLAG_CONFLICT");
-  } else if (ratingIsNonAdultConflict && !anyAdultTrue) {
+  } else if (ratingIsNonAdultConflict && !effectiveAdultClaim) {
     markUnknown(acc, "missing_adult_signal", "RATING_NON_ADULT");
-  } else if (ratingIsChildOrGeneral && !anyAdultTrue) {
+  } else if (ratingIsChildOrGeneral && !effectiveAdultClaim) {
     markUnknown(acc, "missing_adult_signal", "RATING_CHILD_OR_GENERAL");
   } else if (ratingUnrecognized) {
     markUnknown(acc, "missing_adult_signal", "RATING_UNRECOGNIZED");
   }
 
-  const hasPositiveAdultSignal =
+  // isAdultCatalog is never derived from sourceScope and never self-authenticates
+  // without host-approved directEvidenceApproval.
+  const hasDirectAdultClaim =
     anyAdultTrue &&
     !anyAdultFalse &&
     !ratingIsChildOrGeneral &&
     !ratingIsNonAdultConflict &&
     !ratingUnrecognized;
 
+  const hasPositiveAdultSignal = hasDirectAdultClaim && directEvidenceApproved;
+
   return {
     hasPositiveAdultSignal,
-    hasAdultContext: anyAdultTrue,
+    hasDirectAdultClaim,
+    hasAdultContext: effectiveAdultClaim,
   };
 }
 
@@ -1009,7 +1435,6 @@ function evaluateTaxonomy(
 
 interface TextEvaluationSummary {
   readonly hasTitle: boolean;
-  readonly hasSynopsis: boolean;
 }
 
 function evaluateTextFields(
@@ -1018,15 +1443,14 @@ function evaluateTextFields(
   acc: EvaluationAccumulator,
 ): TextEvaluationSummary {
   if (text === undefined) {
-    return { hasTitle: false, hasSynopsis: false };
+    return { hasTitle: false };
   }
   if (!isPlainRecord(text)) {
     markUnknown(acc, "malformed_input");
-    return { hasTitle: false, hasSynopsis: false };
+    return { hasTitle: false };
   }
 
   let hasTitle = false;
-  let hasSynopsis = false;
 
   if (text.title !== undefined) {
     const normalized = normalizeTextForSafety(text.title, MAX_TEXT_FIELD_LENGTH);
@@ -1080,9 +1504,6 @@ function evaluateTextFields(
           : "text_limit_exceeded",
       );
     } else if (normalized.canonical.length > 0) {
-      if (hasLexicalSynopsisContent(normalized.canonical)) {
-        hasSynopsis = true;
-      }
       scanNormalizedText(normalized, "text", hasAdultContext, acc);
     }
   }
@@ -1100,9 +1521,6 @@ function evaluateTextFields(
           : "text_limit_exceeded",
       );
     } else if (normalized.canonical.length > 0) {
-      if (hasLexicalSynopsisContent(normalized.canonical)) {
-        hasSynopsis = true;
-      }
       scanNormalizedText(normalized, "text", hasAdultContext, acc);
     }
   }
@@ -1125,7 +1543,7 @@ function evaluateTextFields(
     }
   }
 
-  return { hasTitle, hasSynopsis };
+  return { hasTitle };
 }
 
 function evaluateEpisodeFields(
@@ -1270,16 +1688,29 @@ function logDecision(
   }
 }
 
+interface CoreSignalsResult {
+  readonly hasAdultContext: boolean;
+  readonly hasValidAuditedSourceScope: boolean;
+  readonly sourceScopeRef: string | null;
+  readonly hasPositiveAdultSignal: boolean;
+  readonly directEvidenceApproved: boolean;
+  readonly approvalRef: string | null;
+  readonly trustLevel: SourceTrustLevel;
+}
+
 function evaluateCoreSignals(
   source: SafetySourceInfo | undefined,
+  sourceScope: SafetySourceScopeEvidence | undefined,
+  directEvidenceApproval: SafetyDirectEvidenceApproval | undefined,
   providerFlags: SafetyProviderFlags | undefined,
   taxonomy: SafetyTaxonomyInput | undefined,
   text: SafetyTextInput | undefined,
   idCtx: ParsedIdContext,
   explicitPersistedStatus: SafetyDecision | undefined,
   options: ContentSafetyGateOptions,
+  hostContext: ParsedHostOperationContext | null,
   acc: EvaluationAccumulator,
-): { readonly hasAdultContext: boolean } {
+): CoreSignalsResult {
   const defaultTrust = options.defaultSourceTrust ?? "unknown";
 
   // Priority 1 & 6: manual denylist + persisted REJECT status.
@@ -1292,15 +1723,27 @@ function evaluateCoreSignals(
     acc,
   );
 
-  // Priority 3 & 8: provider adult flags & conflicts.
-  const flagResult = evaluateProviderFlags(providerFlags, acc);
+  // Balanced Policy v1.1 (P1): caller-supplied sourceScope / directEvidenceApproval
+  // are ALWAYS forbidden and fail closed. Authoritative scope & direct-evidence
+  // approval come strictly from live host-resolver lookups bound to hostContext.
+  rejectCallerSuppliedEvidence(sourceScope, directEvidenceApproval, acc);
+  const {
+    hasValidAuditedSourceScope,
+    sourceScopeRef,
+    directEvidenceApproved,
+    approvalRef,
+  } = resolveHostBoundEvidence(hostContext, idCtx, options, acc);
 
-  // Priority 2 & 4: taxonomy and series text blocklist/age checks.
-  const taxonomySummary = evaluateTaxonomy(
-    taxonomy,
-    flagResult.hasAdultContext,
+  // Priority 3 & 8: provider adult flags & conflicts.
+  const flagResult = evaluateProviderFlags(
+    providerFlags,
+    hasValidAuditedSourceScope,
+    directEvidenceApproved,
     acc,
   );
+
+  // Priority 2 & 4: scan all available taxonomy and series text fields.
+  evaluateTaxonomy(taxonomy, flagResult.hasAdultContext, acc);
   const textSummary = evaluateTextFields(
     text,
     flagResult.hasAdultContext,
@@ -1311,27 +1754,37 @@ function evaluateCoreSignals(
   // + "her teacher" in synopsis, or "gakuen" + "student" without adult disambiguator).
   applyContextualYouthDecisions(acc, "age_ambiguous_term");
 
-  // Priority 9: source trust posture (verified_adult alone is NEVER sufficient).
+  // Priority 9: source trust posture (operational posture ONLY; NEVER adult evidence).
   const trustLevel = resolveTrustLevel(source, defaultTrust, acc);
   if (trustLevel === "unknown" || trustLevel === "untrusted") {
     markUnknown(acc, "untrusted_source_posture");
   }
 
-  // Priority 10: completeness requirements.
-  if (!flagResult.hasPositiveAdultSignal) {
+  // Balanced Policy v1.1 eligibility:
+  // Accept EITHER host-approved direct item-level adult evidence OR exact audited
+  // adult-only source scope. Missing optional taxonomy/synopsis/description/releaseInfo
+  // alone does not block eligible content; missing title still returns UNKNOWN.
+  const isAdultEligible =
+    flagResult.hasPositiveAdultSignal || hasValidAuditedSourceScope;
+  if (!isAdultEligible) {
+    if (flagResult.hasDirectAdultClaim && !directEvidenceApproved) {
+      markUnknown(acc, "direct_evidence_unapproved");
+    }
     markUnknown(acc, "missing_adult_signal");
-  }
-  if (taxonomySummary.nonEmptyCount === 0) {
-    markUnknown(acc, "missing_taxonomy");
   }
   if (!textSummary.hasTitle) {
     markUnknown(acc, "missing_metadata");
   }
-  if (trustLevel === "standard" && !textSummary.hasSynopsis) {
-    markUnknown(acc, "missing_metadata");
-  }
 
-  return { hasAdultContext: flagResult.hasAdultContext };
+  return {
+    hasAdultContext: flagResult.hasAdultContext,
+    hasValidAuditedSourceScope,
+    sourceScopeRef,
+    hasPositiveAdultSignal: flagResult.hasPositiveAdultSignal,
+    directEvidenceApproved,
+    approvalRef,
+    trustLevel,
+  };
 }
 
 interface SeriesEvaluationOutput {
@@ -1340,12 +1793,19 @@ interface SeriesEvaluationOutput {
   readonly hasSupportingYouthContext: boolean;
   readonly hasAdultDisambiguator: boolean;
   readonly contextualYouthFamilies: ReadonlySet<string>;
+  readonly hasValidAuditedSourceScope: boolean;
+  readonly sourceScopeRef: string | null;
+  readonly hasPositiveAdultSignal: boolean;
+  readonly directEvidenceApproved: boolean;
+  readonly approvalRef: string | null;
+  readonly trustLevel: SourceTrustLevel;
 }
 
 function evaluateSeriesSignals(
   seriesSignals: SafetySeriesSignals,
   authoritativeParentId: string | undefined,
   options: ContentSafetyGateOptions,
+  hostContext: ParsedHostOperationContext | null,
 ): SeriesEvaluationOutput {
   const acc = createAccumulator();
   if (!isPlainRecord(seriesSignals)) {
@@ -1356,6 +1816,12 @@ function evaluateSeriesSignals(
       hasSupportingYouthContext: false,
       hasAdultDisambiguator: false,
       contextualYouthFamilies: new Set<string>(),
+      hasValidAuditedSourceScope: false,
+      sourceScopeRef: null,
+      hasPositiveAdultSignal: false,
+      directEvidenceApproved: false,
+      approvalRef: null,
+      trustLevel: "unknown",
     };
   }
   const typedSeries = seriesSignals as SafetySeriesSignals;
@@ -1386,18 +1852,26 @@ function evaluateSeriesSignals(
     undefined,
     acc,
   );
-  evaluateCoreSignals(
+  const coreResult = evaluateCoreSignals(
     typedSeries.source,
+    typedSeries.sourceScope,
+    typedSeries.directEvidenceApproval,
     typedSeries.providerFlags,
     typedSeries.taxonomy,
     typedSeries.text,
     idCtx,
     typedSeries.persistedStatus,
     options,
+    hostContext,
     acc,
   );
   if (!acc.hasHardReject && !acc.hasUnknown) {
-    acc.reasonCodes.add("verified_adult_allow");
+    if (coreResult.hasValidAuditedSourceScope) {
+      acc.reasonCodes.add("audited_source_scope_allow");
+    }
+    if (coreResult.hasPositiveAdultSignal) {
+      acc.reasonCodes.add("direct_adult_evidence_allow");
+    }
   }
   return {
     result: finalizeResult("metadata", acc),
@@ -1405,20 +1879,97 @@ function evaluateSeriesSignals(
     hasSupportingYouthContext: acc.hasSupportingYouthContext,
     hasAdultDisambiguator: acc.hasAdultDisambiguator,
     contextualYouthFamilies: acc.contextualYouthFamilies,
+    hasValidAuditedSourceScope: coreResult.hasValidAuditedSourceScope,
+    sourceScopeRef: coreResult.sourceScopeRef,
+    hasPositiveAdultSignal: coreResult.hasPositiveAdultSignal,
+    directEvidenceApproved: coreResult.directEvidenceApproved,
+    approvalRef: coreResult.approvalRef,
+    trustLevel: coreResult.trustLevel,
   };
 }
 
-export function createContentSafetyGate(
-  options: ContentSafetyGateOptions = {},
-): ContentSafetyGate {
-  function evaluateDetailed(input: SafetyEvaluationInput): SafetyEvaluationResult {
+function resolveDirectEvidenceOrigin(operation: LogicalOperation): EvidenceOrigin {
+  switch (operation) {
+    case "catalog":
+      return "catalog_response";
+    case "search":
+      return "search_response";
+    case "metadata":
+      return "metadata_response";
+    case "episodes":
+    case "streams":
+      return "parent_series_evidence";
+  }
+}
+
+function buildHostProvenance(
+  hostContext: ParsedHostOperationContext | null,
+  result: SafetyEvaluationResult,
+  allowViaAuditedScope: boolean,
+  sourceScopeRef: string | null,
+  allowViaDirectEvidence: boolean,
+  approvalRef: string | null,
+  trustLevel: SourceTrustLevel,
+): HostEvaluationProvenance | null {
+  if (
+    result.decision !== "ALLOW" ||
+    hostContext === null ||
+    !hostContext.valid
+  ) {
+    return null;
+  }
+  if (trustLevel !== "standard" && trustLevel !== "verified_adult") {
+    return null;
+  }
+  if (allowViaAuditedScope && sourceScopeRef !== null && isValidOpaqueAuditRef(sourceScopeRef)) {
+    return Object.freeze({
+      operation: hostContext.operation,
+      eligibilityBasis: "audited_source_scope" as const,
+      evidenceOrigin: "host_audited_scope" as const,
+      sourceScopeRef,
+      approvalRef: null,
+      trustLevelSnapshot: trustLevel,
+    });
+  }
+  if (allowViaDirectEvidence && approvalRef !== null && isValidOpaqueAuditRef(approvalRef)) {
+    return Object.freeze({
+      operation: hostContext.operation,
+      eligibilityBasis: "direct_item" as const,
+      evidenceOrigin: resolveDirectEvidenceOrigin(hostContext.operation),
+      sourceScopeRef: null,
+      approvalRef,
+      trustLevelSnapshot: trustLevel,
+    });
+  }
+  return null;
+}
+
+function isAllowedHostOpBoundary(
+  operation: LogicalOperation,
+  boundary: SafetyBoundary,
+): boolean {
+  if (operation === boundary) {
+    return true;
+  }
+  // Series-level preflight/postflight for episodes/streams evaluates boundary: "metadata"
+  // strictly under the target operation's own host context (no metadata authority transfer).
+  return (operation === "episodes" || operation === "streams") && boundary === "metadata";
+}
+
+function createGateEvaluator(
+  options: ContentSafetyGateOptions,
+  hostContext: ParsedHostOperationContext | null,
+): HostBoundSafetyEvaluator {
+  function evaluateDetailedWithProvenance(
+    input: SafetyEvaluationInput,
+  ): HostBoundEvaluationOutcome {
     const acc = createAccumulator();
 
     if (!isPlainRecord(input) || !VALID_BOUNDARIES.has(input.boundary)) {
       markUnknown(acc, "malformed_input");
       const fallbackResult = finalizeResult("metadata", acc);
       logDecision(options.logger, fallbackResult, undefined, undefined);
-      return fallbackResult;
+      return { result: fallbackResult, provenance: null };
     }
 
     const boundary = input.boundary;
@@ -1426,12 +1977,22 @@ export function createContentSafetyGate(
     let loggedProviderCode: string | undefined;
 
     try {
+      if (hostContext !== null) {
+        if (!hostContext.valid) {
+          markUnknown(acc, "source_scope_mismatch", "HOST_OPERATION_CONTEXT_INVALID");
+        } else if (!isAllowedHostOpBoundary(hostContext.operation, boundary)) {
+          markUnknown(acc, "source_scope_mismatch", "HOST_OPERATION_BOUNDARY_MISMATCH");
+        }
+      }
+
       // Search pre-fanout gate: a clean query ONLY permits pre-fanout, never authorizes returned items.
       if (
         boundary === "search" &&
         input.id === undefined &&
         input.parentSeriesId === undefined &&
         input.source === undefined &&
+        input.sourceScope === undefined &&
+        input.directEvidenceApproval === undefined &&
         input.providerFlags === undefined &&
         input.taxonomy === undefined &&
         input.text === undefined &&
@@ -1443,7 +2004,7 @@ export function createContentSafetyGate(
           markUnknown(acc, "fail_closed_default");
           const result = finalizeResult(boundary, acc);
           logDecision(options.logger, result, undefined, undefined);
-          return result;
+          return { result, provenance: null };
         }
         const normalizedQuery = normalizeTextForSafety(
           input.searchQuery,
@@ -1458,13 +2019,13 @@ export function createContentSafetyGate(
           );
           const result = finalizeResult(boundary, acc);
           logDecision(options.logger, result, undefined, undefined);
-          return result;
+          return { result, provenance: null };
         }
         if (normalizedQuery.canonical.length === 0) {
           markUnknown(acc, "malformed_input");
           const result = finalizeResult(boundary, acc);
           logDecision(options.logger, result, undefined, undefined);
-          return result;
+          return { result, provenance: null };
         }
 
         scanNormalizedText(normalizedQuery, "search", true, acc);
@@ -1474,7 +2035,7 @@ export function createContentSafetyGate(
         }
         const result = finalizeResult(boundary, acc);
         logDecision(options.logger, result, undefined, undefined);
-        return result;
+        return { result, provenance: null };
       }
 
       // Full item-level evaluation across catalog, search results, metadata, episodes, and streams.
@@ -1509,6 +2070,26 @@ export function createContentSafetyGate(
       }
 
       let hasAdultContext = false;
+      let allowViaAuditedScope = false;
+      let effectiveSourceScopeRef: string | null = null;
+      let allowViaDirectEvidence = false;
+      let effectiveApprovalRef: string | null = null;
+      let effectiveTrustLevel: SourceTrustLevel = options.defaultSourceTrust ?? "unknown";
+
+      // Streams require an exact episode ID (both season and episode coordinates).
+      // Series-only stream IDs fail closed with UNKNOWN (missing_episode_identity).
+      let outerEpisodeIdValid = false;
+      if (idCtx.valid && idCtx.id !== undefined) {
+        try {
+          const parsedOuterKind = parseAddonId(idCtx.id);
+          outerEpisodeIdValid = parsedOuterKind.kind === "episode";
+        } catch {
+          outerEpisodeIdValid = false;
+        }
+      }
+      if (boundary === "streams" && !outerEpisodeIdValid) {
+        markUnknown(acc, "missing_episode_identity");
+      }
 
       // For episodes & streams, parent series safety MUST be checked first when supplied.
       if (
@@ -1519,6 +2100,7 @@ export function createContentSafetyGate(
           input.seriesSignals,
           authoritativeSeriesId,
           options,
+          hostContext,
         );
         const parentResult = parentEval.result;
         if (parentEval.hasContextualYouthTerm) {
@@ -1547,6 +2129,12 @@ export function createContentSafetyGate(
           }
         }
 
+        // Caller-supplied outer sourceScope / directEvidenceApproval are ALWAYS forbidden.
+        rejectCallerSuppliedEvidence(
+          input.sourceScope,
+          input.directEvidenceApproval,
+          acc,
+        );
         // Check item/episode IDs & explicit persisted status against denylist even when inheriting parent signals.
         const effectiveSource = input.source ?? input.seriesSignals.source;
         checkDenylistAndPersistedStatus(
@@ -1557,6 +2145,33 @@ export function createContentSafetyGate(
           options.idMappingRepository,
           acc,
         );
+
+        // Re-verify host-bound provider match against the outer item ID context.
+        const outerHostEvidence = resolveHostBoundEvidence(
+          hostContext,
+          idCtx,
+          options,
+          acc,
+        );
+        const effectiveSourceScopeValid =
+          parentEval.hasValidAuditedSourceScope &&
+          outerHostEvidence.hasValidAuditedSourceScope &&
+          parentEval.sourceScopeRef !== null &&
+          outerHostEvidence.sourceScopeRef === parentEval.sourceScopeRef;
+        const effectiveDirectApprovalValid =
+          parentEval.directEvidenceApproved &&
+          outerHostEvidence.directEvidenceApproved &&
+          parentEval.approvalRef !== null &&
+          outerHostEvidence.approvalRef === parentEval.approvalRef;
+        allowViaAuditedScope = effectiveSourceScopeValid;
+        effectiveSourceScopeRef = effectiveSourceScopeValid
+          ? parentEval.sourceScopeRef
+          : null;
+        allowViaDirectEvidence =
+          parentEval.hasPositiveAdultSignal && effectiveDirectApprovalValid;
+        effectiveApprovalRef = effectiveDirectApprovalValid
+          ? parentEval.approvalRef
+          : null;
 
         // Enforce the MORE restrictive trust posture between outer input.source and seriesSignals.source.
         const defaultTrust = options.defaultSourceTrust ?? "unknown";
@@ -1572,27 +2187,29 @@ export function createContentSafetyGate(
             ? resolveTrustLevel(input.source, defaultTrust, acc)
             : parentTrust;
         const effectiveTrust = moreRestrictiveTrust(parentTrust, outerTrust);
+        effectiveTrustLevel = effectiveTrust;
         if (effectiveTrust === "unknown" || effectiveTrust === "untrusted") {
           markUnknown(acc, "untrusted_source_posture");
-        } else if (
-          effectiveTrust === "standard" &&
-          !hasValidNonEmptySynopsis(input.text) &&
-          !hasValidNonEmptySynopsis(
-            isPlainRecord(input.seriesSignals)
-              ? (input.seriesSignals as SafetySeriesSignals).text
-              : undefined,
-          )
-        ) {
-          // Enforce standard trust's synopsis requirement even when nested seriesSignals
-          // was evaluated under a more permissive verified_adult posture.
-          markUnknown(acc, "missing_metadata");
         }
 
         const flagResult = evaluateProviderFlags(
           input.providerFlags ?? input.seriesSignals.providerFlags,
+          effectiveSourceScopeValid,
+          effectiveDirectApprovalValid,
           acc,
         );
         hasAdultContext = flagResult.hasAdultContext;
+        if (flagResult.hasPositiveAdultSignal) {
+          allowViaDirectEvidence = true;
+        }
+        if (
+          !flagResult.hasPositiveAdultSignal &&
+          !effectiveSourceScopeValid &&
+          flagResult.hasDirectAdultClaim &&
+          !effectiveDirectApprovalValid
+        ) {
+          markUnknown(acc, "direct_evidence_unapproved");
+        }
 
         // If item-specific taxonomy or text overrides are provided, scan them as well.
         if (input.taxonomy !== undefined) {
@@ -1604,18 +2221,27 @@ export function createContentSafetyGate(
       } else {
         const coreResult = evaluateCoreSignals(
           input.source,
+          input.sourceScope,
+          input.directEvidenceApproval,
           input.providerFlags,
           input.taxonomy,
           input.text,
           idCtx,
           input.persistedStatus,
           options,
+          hostContext,
           acc,
         );
         hasAdultContext = coreResult.hasAdultContext;
+        allowViaAuditedScope = coreResult.hasValidAuditedSourceScope;
+        effectiveSourceScopeRef = coreResult.sourceScopeRef;
+        allowViaDirectEvidence = coreResult.hasPositiveAdultSignal;
+        effectiveApprovalRef = coreResult.approvalRef;
+        effectiveTrustLevel = coreResult.trustLevel;
       }
 
       // Also scan episode-level ID/title/name/overview if provided.
+      let episodeIdentityVerified = outerEpisodeIdValid;
       if (input.episode !== undefined) {
         const effectiveSource =
           input.source ??
@@ -1630,11 +2256,13 @@ export function createContentSafetyGate(
             const parsedEp = parseAddonId(input.episode.id);
             if (parsedEp.kind !== "episode") {
               markUnknown(acc, "malformed_input");
+              episodeIdentityVerified = false;
             } else if (
               authoritativeSeriesId !== undefined &&
               parsedEp.seriesId !== authoritativeSeriesId
             ) {
               markUnknown(acc, "malformed_input");
+              episodeIdentityVerified = false;
             } else if (idCtx.valid && idCtx.id !== undefined) {
               const parsedOuter = parseAddonId(idCtx.id);
               if (
@@ -1644,7 +2272,12 @@ export function createContentSafetyGate(
                 // Direct episode-level input.id must match episode.id exactly,
                 // not merely share the same parent series.
                 markUnknown(acc, "malformed_input");
+                episodeIdentityVerified = false;
+              } else {
+                episodeIdentityVerified = true;
               }
+            } else {
+              episodeIdentityVerified = true;
             }
             // L2: Verify episode season/episode numbers match the encoded episode ID.
             if (parsedEp.kind === "episode" && isPlainRecord(input.episode)) {
@@ -1653,16 +2286,19 @@ export function createContentSafetyGate(
                 input.episode.season !== parsedEp.season
               ) {
                 markUnknown(acc, "malformed_input");
+                episodeIdentityVerified = false;
               }
               if (
                 input.episode.episode !== undefined &&
                 input.episode.episode !== parsedEp.episode
               ) {
                 markUnknown(acc, "malformed_input");
+                episodeIdentityVerified = false;
               }
             }
           } catch {
             markUnknown(acc, "malformed_input");
+            episodeIdentityVerified = false;
           }
           const epIdCtx = resolveIdContext(
             input.episode.id,
@@ -1679,6 +2315,7 @@ export function createContentSafetyGate(
           );
         } else if (isPlainRecord(input.episode) && input.episode.id !== undefined) {
           markUnknown(acc, "malformed_input");
+          episodeIdentityVerified = false;
         } else if (isPlainRecord(input.episode) && idCtx.valid && idCtx.id !== undefined) {
           // L2: Even when episode.id is omitted, verify season/episode numbers
           // against an encoded episode ID passed on the outer input.id.
@@ -1690,39 +2327,27 @@ export function createContentSafetyGate(
                 input.episode.season !== parsedOuter.season
               ) {
                 markUnknown(acc, "malformed_input");
+                episodeIdentityVerified = false;
               }
               if (
                 input.episode.episode !== undefined &&
                 input.episode.episode !== parsedOuter.episode
               ) {
                 markUnknown(acc, "malformed_input");
+                episodeIdentityVerified = false;
               }
             }
           } catch {
             markUnknown(acc, "malformed_input");
+            episodeIdentityVerified = false;
           }
         }
-        const hasEpisodeText = evaluateEpisodeFields(
-          input.episode,
-          hasAdultContext,
-          acc,
-        );
-        if (
-          !hasEpisodeText &&
-          (boundary === "episodes" ||
-            (boundary === "streams" &&
-              idCtx.parentSeriesId !== undefined &&
-              idCtx.parentSeriesId !== idCtx.id))
-        ) {
-          markUnknown(acc, "missing_metadata");
-        }
-      } else if (
-        boundary === "episodes" ||
-        (boundary === "streams" &&
-          idCtx.parentSeriesId !== undefined &&
-          idCtx.parentSeriesId !== idCtx.id)
-      ) {
-        markUnknown(acc, "missing_metadata");
+        // Balanced Policy v1.1: episode text is optional, but any supplied text is scanned.
+        evaluateEpisodeFields(input.episode, hasAdultContext, acc);
+      }
+
+      if (boundary === "episodes" && !episodeIdentityVerified) {
+        markUnknown(acc, "missing_episode_identity");
       }
 
       if (input.searchQuery !== undefined) {
@@ -1750,20 +2375,38 @@ export function createContentSafetyGate(
       );
 
       if (!acc.hasHardReject && !acc.hasUnknown) {
-        acc.reasonCodes.add("verified_adult_allow");
+        if (allowViaAuditedScope) {
+          acc.reasonCodes.add("audited_source_scope_allow");
+        }
+        if (allowViaDirectEvidence) {
+          acc.reasonCodes.add("direct_adult_evidence_allow");
+        }
       }
 
       const result = finalizeResult(boundary, acc);
+      const provenance = buildHostProvenance(
+        hostContext,
+        result,
+        allowViaAuditedScope,
+        effectiveSourceScopeRef,
+        allowViaDirectEvidence,
+        effectiveApprovalRef,
+        effectiveTrustLevel,
+      );
       logDecision(options.logger, result, loggedId, loggedProviderCode);
-      return result;
+      return { result, provenance };
     } catch {
       // Final fail-closed safety net: never throw or allow on unexpected errors.
       acc.hasUnknown = true;
       acc.reasonCodes.add("malformed_input");
       const result = finalizeResult(boundary, acc);
       logDecision(options.logger, result, loggedId, loggedProviderCode);
-      return result;
+      return { result, provenance: null };
     }
+  }
+
+  function evaluateDetailed(input: SafetyEvaluationInput): SafetyEvaluationResult {
+    return evaluateDetailedWithProvenance(input).result;
   }
 
   return {
@@ -1771,5 +2414,30 @@ export function createContentSafetyGate(
       return evaluateDetailed(input).decision;
     },
     evaluateDetailed,
+    evaluateDetailedWithProvenance,
   };
+}
+
+// Public SafetyGate: NEVER honors caller-supplied sourceScope or directEvidenceApproval
+// and NEVER invokes host scope/direct-approval resolvers.
+export function createContentSafetyGate(
+  options: ContentSafetyGateOptions = {},
+): ContentSafetyGate {
+  return createGateEvaluator(options, null);
+}
+
+// Internal Layer 1 host-bound evaluator factory used directly by authority-runtime.ts
+// (and wrapped by the test-only classifier-test-authority.ts entry point).
+// NEVER re-exported from src/safety/index.ts or src/index.ts.
+export function createHostBoundSafetyAuthority(
+  options: ContentSafetyGateOptions = {},
+): HostAuthorizedSafetyGate {
+  const safetyGate = createGateEvaluator(options, null);
+  return Object.freeze({
+    safetyGate,
+    forOperation(hostOp: HostOperationContext): HostBoundSafetyEvaluator {
+      const boundContext = parseHostOperationContext(hostOp);
+      return createGateEvaluator(options, boundContext);
+    },
+  });
 }

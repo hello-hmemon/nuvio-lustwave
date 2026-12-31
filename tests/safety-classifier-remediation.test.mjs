@@ -10,7 +10,33 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createContentSafetyGate } from "../dist/safety/classifier.js";
+import { createSafetyGateWithHostAuthority } from "../dist/safety/classifier-test-authority.js";
 import { buildSeriesId } from "../dist/utils/id-codec.js";
+
+const TEST_DIRECT_APPROVAL = Object.freeze({
+  providerCode: "hv",
+  operation: "metadata",
+  endpointId: "test-items",
+  auditRef: "AUDIT-TEST-DIRECT-1",
+  verifiedAt: "2026-12-30T00:00:00.000Z",
+});
+
+const TEST_HOST_OP = Object.freeze({
+  providerCode: TEST_DIRECT_APPROVAL.providerCode,
+  operation: TEST_DIRECT_APPROVAL.operation,
+  endpointId: TEST_DIRECT_APPROVAL.endpointId,
+});
+
+function createApprovedGate() {
+  return createSafetyGateWithHostAuthority({
+    resolveDirectEvidenceApproval: (providerCode, operation, endpointId) =>
+      providerCode === TEST_DIRECT_APPROVAL.providerCode &&
+      operation === TEST_DIRECT_APPROVAL.operation &&
+      endpointId === TEST_DIRECT_APPROVAL.endpointId
+        ? TEST_DIRECT_APPROVAL
+        : undefined,
+  }).forOperation(TEST_HOST_OP);
+}
 
 function makeSignals(nativeKey, overrides = {}) {
   const seriesId = buildSeriesId("hv", nativeKey);
@@ -41,8 +67,8 @@ function makeSignals(nativeKey, overrides = {}) {
   };
 }
 
-test("missing mandatory metadata fields never ALLOW", () => {
-  const gate = createContentSafetyGate();
+test("missing mandatory metadata fields never ALLOW (v1.1: optional taxonomy/synopsis allowed)", () => {
+  const gate = createApprovedGate();
   const nativeKey = "incomplete-fields";
 
   const cases = [
@@ -53,23 +79,12 @@ test("missing mandatory metadata fields never ALLOW", () => {
       },
     },
     {
-      label: "missing taxonomy (empty genres and tags)",
-      overrides: { taxonomy: { genres: [], tags: [] } },
-    },
-    {
       label: "missing title (whitespace only)",
       overrides: { text: { title: "   ", synopsis: "An adult drama among colleagues." } },
     },
     {
       label: "missing title (verified_adult is NOT exempt)",
       overrides: { text: { title: undefined, synopsis: undefined } },
-    },
-    {
-      label: "standard trust without synopsis",
-      overrides: {
-        source: { providerCode: "hv", nativeKey, trustLevel: "standard" },
-        text: { title: "Midnight Lounge", synopsis: undefined },
-      },
     },
     {
       label: "untrusted posture",
@@ -85,6 +100,25 @@ test("missing mandatory metadata fields never ALLOW", () => {
       `expected non-ALLOW for: ${label}`,
     );
   }
+
+  // Balanced Policy v1.1: missing optional taxonomy or synopsis alone does not block eligible content
+  assert.equal(
+    gate.evaluate({
+      boundary: "metadata",
+      ...makeSignals(nativeKey, { taxonomy: { genres: [], tags: [] } }),
+    }),
+    "ALLOW",
+  );
+  assert.equal(
+    gate.evaluate({
+      boundary: "metadata",
+      ...makeSignals(nativeKey, {
+        source: { providerCode: "hv", nativeKey, trustLevel: "standard" },
+        text: { title: "Midnight Lounge", synopsis: undefined },
+      }),
+    }),
+    "ALLOW",
+  );
 });
 
 test("leetspeak/obfuscation bypasses REJECT", () => {
@@ -141,7 +175,7 @@ test("taxonomy consistency: non-string entries fail closed as malformed_input", 
 });
 
 test("taxonomy with blocked terms REJECTs; clean taxonomy ALLOWs", () => {
-  const gate = createContentSafetyGate();
+  const gate = createApprovedGate();
   const nativeKey = "taxonomy-blocked";
 
   const blocked = gate.evaluate({

@@ -10,7 +10,36 @@ import { openDatabase } from "../dist/db/database.js";
 import { createIdMappingRepository } from "../dist/db/id-mapping-repository.js";
 import { createSafetyDenylistRepository } from "../dist/db/safety-denylist-repository.js";
 import { createContentSafetyGate } from "../dist/safety/classifier.js";
+import { createSafetyGateWithHostAuthority } from "../dist/safety/classifier-test-authority.js";
 import { buildSeriesId, buildEpisodeId } from "../dist/utils/id-codec.js";
+
+const TEST_DIRECT_APPROVAL = Object.freeze({
+  providerCode: "hv",
+  operation: "metadata",
+  endpointId: "test-items",
+  auditRef: "AUDIT-TEST-DIRECT-1",
+  verifiedAt: "2026-12-30T00:00:00.000Z",
+});
+
+function createApprovedGate(options = {}, operation = "metadata") {
+  const approval = Object.freeze({
+    ...TEST_DIRECT_APPROVAL,
+    operation,
+  });
+  return createSafetyGateWithHostAuthority({
+    resolveDirectEvidenceApproval: (providerCode, op, endpointId) =>
+      providerCode === approval.providerCode &&
+      op === approval.operation &&
+      endpointId === approval.endpointId
+        ? approval
+        : undefined,
+    ...options,
+  }).forOperation({
+    providerCode: approval.providerCode,
+    operation,
+    endpointId: approval.endpointId,
+  });
+}
 
 function cleanMetadata(id, source) {
   return {
@@ -94,7 +123,7 @@ test("M2-P2.6: valid mapped series evaluates to ALLOW and preserves mapping iden
   try {
     const idRepo = createIdMappingRepository(db);
     const denyRepo = createSafetyDenylistRepository(db);
-    const gate = createContentSafetyGate({ denylistRepository: denyRepo, idMappingRepository: idRepo });
+    const gate = createApprovedGate({ denylistRepository: denyRepo, idMappingRepository: idRepo });
     const mapping = idRepo.saveOrGetSeriesMapping({ providerCode: "hv", nativeKey: "mapped-native", safetyStatus: "ALLOW" }).mapping;
     const r = gate.evaluateDetailed(cleanMetadata(mapping.id, matchingSource("mapped-native")));
     assert.equal(r.decision, "ALLOW");
@@ -106,7 +135,7 @@ test("M2-P2.7: valid mapped episode evaluates to ALLOW via parent series mapping
   try {
     const idRepo = createIdMappingRepository(db);
     const denyRepo = createSafetyDenylistRepository(db);
-    const gate = createContentSafetyGate({ denylistRepository: denyRepo, idMappingRepository: idRepo });
+    const gate = createApprovedGate({ denylistRepository: denyRepo, idMappingRepository: idRepo }, "episodes");
     const mapping = idRepo.saveOrGetSeriesMapping({ providerCode: "hv", nativeKey: "mapped-native", safetyStatus: "ALLOW" }).mapping;
     const seriesId = mapping.id;
     const epId = buildEpisodeId("hv", "mapped-native", 1, 1);
