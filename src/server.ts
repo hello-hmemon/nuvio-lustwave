@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddonManifest } from "./manifest.js";
 import {
-  dispatchRoute,
+  dispatchRouteAsync,
   extractValidatedPathname,
   matchRoute,
 } from "./router.js";
@@ -19,6 +19,7 @@ export interface AddonServerDependencies {
   readonly manifest: AddonManifest;
   readonly safetyGate: SafetyGate;
   readonly logger: Logger;
+  readonly routeService?: import("./router.js").HttpRouteService;
   readonly startedAtMs?: number;
 }
 
@@ -84,6 +85,16 @@ export function createAddonServer(
     let routeTemplate = "unmatched";
     let status = 500;
 
+    const controller = new AbortController();
+    const onAbort = (): void => controller.abort();
+    const onClose = (): void => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    };
+    req.on("aborted", onAbort);
+    res.on("close", onClose);
+
     try {
       applyCommonHeaders(res, requestId);
 
@@ -94,11 +105,19 @@ export function createAddonServer(
         routeTemplate = match.template;
       }
 
-      const result = dispatchRoute(match, method, {
+      const result = await dispatchRouteAsync(match, method, {
         manifest: deps.manifest,
         safetyGate: deps.safetyGate,
         getUptimeSeconds,
+        ...(deps.routeService !== undefined ? { routeService: deps.routeService } : {}),
+        signal: controller.signal,
       });
+
+      if (controller.signal.aborted || res.writableEnded || res.headersSent) {
+        reqLogger.info("request_aborted_before_write", { method, route: routeTemplate });
+        res.destroy();
+        return;
+      }
 
       status = result.status;
       if (result.allowMethods !== undefined) {
@@ -127,6 +146,11 @@ export function createAddonServer(
       }
 
       applyCommonHeaders(res, requestId);
+      if (controller.signal.aborted) {
+        reqLogger.info("request_aborted_after_error", { method, route: routeTemplate });
+        res.destroy();
+        return;
+      }
       if (normalized.allowedMethods !== undefined) {
         res.setHeader("Allow", normalized.allowedMethods.join(", "));
       }
@@ -141,6 +165,8 @@ export function createAddonServer(
         });
       }
     } finally {
+      req.off("aborted", onAbort);
+      res.off("close", onClose);
       const durationMs =
         Math.round(Number(process.hrtime.bigint() - startNs) / 10_000) / 100;
       reqLogger.info("http_request", {

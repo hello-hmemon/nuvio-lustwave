@@ -71,6 +71,14 @@ export interface RouterContext {
   readonly manifest: AddonManifest;
   readonly safetyGate: SafetyGate;
   readonly getUptimeSeconds: () => number;
+  readonly routeService?: HttpRouteService;
+  readonly signal?: AbortSignal;
+}
+
+export interface HttpRouteService {
+  catalog(type: string, id: string, signal: AbortSignal): Promise<unknown>;
+  metadata(type: string, id: string, signal: AbortSignal): Promise<unknown>;
+  streams(id: string, signal: AbortSignal): Promise<unknown>;
 }
 
 export interface RouteDispatchResult {
@@ -312,6 +320,81 @@ export function dispatchRoute(
         type,
         id,
       );
+      return { status: 200, body };
+    }
+  }
+}
+
+export async function dispatchRouteAsync(
+  match: RouteMatch | undefined,
+  method: string,
+  context: RouterContext,
+): Promise<RouteDispatchResult> {
+  if (match === undefined) {
+    throw new NotFoundError("Resource not found.");
+  }
+
+  const upperMethod = method.toUpperCase();
+  if (upperMethod === "OPTIONS") {
+    return { status: 204, body: undefined, allowMethods: ALLOWED_READ_METHODS };
+  }
+  if (upperMethod !== "GET" && upperMethod !== "HEAD") {
+    throw new MethodNotAllowedError(ALLOWED_READ_METHODS);
+  }
+
+  const routeService = context.routeService;
+  if (routeService === undefined) {
+    return dispatchRoute(match, method, context);
+  }
+
+  const signal = context.signal ?? new AbortController().signal;
+
+  switch (match.kind) {
+    case "manifest":
+      return { status: 200, body: context.manifest };
+    case "health":
+      return {
+        status: 200,
+        body: {
+          status: "ok",
+          version: context.manifest.version,
+          uptimeSeconds: context.getUptimeSeconds(),
+        },
+      };
+    case "catalog": {
+      const type = decodePathSegment(match.rawType, "catalog type");
+      const id = decodePathSegment(match.rawId, "catalog id");
+      if (!context.manifest.types.includes(type)) {
+        throw new NotFoundError("Resource not found.");
+      }
+      const body = await routeService.catalog(type, id, signal);
+      return { status: 200, body };
+    }
+    case "meta": {
+      const type = decodePathSegment(match.rawType, "metadata type");
+      const id = decodePathSegment(match.rawId, "metadata id");
+      if (!context.manifest.types.includes(type)) {
+        throw new NotFoundError("Resource not found.");
+      }
+      const body = await routeService.metadata(type, id, signal);
+      return { status: 200, body };
+    }
+    case "stream": {
+      const type = decodePathSegment(match.rawType, "stream type");
+      const id = decodePathSegment(match.rawId, "stream id");
+      if (!context.manifest.types.includes(type)) {
+        throw new NotFoundError("Resource not found.");
+      }
+      const body = await routeService.streams(id, signal);
+      return { status: 200, body };
+    }
+    case "catalog-extras": {
+      return dispatchRoute(match, method, context);
+    }
+    case "episodes": {
+      const type = decodePathSegment(match.rawType, "episodes type");
+      const id = decodePathSegment(match.rawId, "episodes id");
+      const body = handleEpisodesRequest(context.manifest, context.safetyGate, type, id);
       return { status: 200, body };
     }
   }
