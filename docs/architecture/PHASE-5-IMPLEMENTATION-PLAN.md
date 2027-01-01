@@ -68,7 +68,7 @@ The inventory below is a **historical pre-implementation snapshot** recorded dur
   - `tests/providers.test.mjs`, `tests/safety-policy-v1-1.test.mjs`
 - **Untracked scratch scripts (6 — preserved untouched):**
   - `probe-identity.mjs`, `probe-identity2.mjs`, `test-audit.mjs`, `test-audit-fixed.mjs`, `test-audit-full.mjs`, `test-audit-v3.mjs`
-- **Test inventory (historical planned baseline at Revision 11, pre-implementation):** **18 test files, 155 `test()` declarations** (original 16 files = 91; `tests/providers.test.mjs` = 59; `tests/safety-policy-v1-1.test.mjs` = 5). Zero Revision 11 tests existed at that time.
+- **Test inventory (historical planned baseline at Revision 11, pre-implementation):** **16 test files, 91 `test()` declarations** (original 16 Phase 4 test files). **Verified actual executed inventory (§2.2):** **20 test files, 204 `test()` declarations** — latest execution `node --test`: **204 passed, 0 failed**. Zero Revision 11 tests existed at the time of this historical snapshot.
 
 #### Current Phase 5 working-tree state (`POST-IMPLEMENTATION`, verified)
 
@@ -393,10 +393,10 @@ releaseAuthorizedPayload<T>(
 ): ReleaseOutcome<T>;
 ```
 
-**Phase A — Caller-Controlled Pre-Check (runs BEFORE critical section; may touch caller objects / clock):**
-3. **Read the clock exactly once after caller-controlled processing:** `let nowMs: number; try { nowMs = validateFiniteTimestamp(clock()); } catch { return rejected("clock_error"); }` — never call the clock again.
+**Phase A — Caller-Controlled Pre-Check (runs BEFORE critical section; may touch caller objects / clock; normative order verified in implementation):**
 1. **Extract and validate caller-controlled hints:** If `nonAuthoritativeHint` is provided, run closed own-data extraction inside `try/catch` (no getters invoked; Proxy traps caught and turned into `rejected("invalid_hint")` **without** entering the critical section or consuming any handle). The hint is copied strictly into fresh local primitives; it is **never** passed into the critical section as a live reference and **never** establishes authorization. If `nonAuthoritativeHint` is absent, skip extraction.
 2. **Validate handle and batch summary immediately:** If `handle` is not an object (or is a known `BatchSummaryProvenance` marker), return `rejected("unknown_or_forged_handle")` or `rejected("batch_summary_non_authorizing")`.
+3. **Read the clock exactly once after caller-controlled processing:** `let nowMs: number; try { nowMs = validateFiniteTimestamp(clock()); } catch { return rejected("clock_error"); }` — never call the clock again.
 
 **Phase B — Trap-Free Synchronous Critical Section (ZERO `await`, ZERO callbacks, ZERO getters, ZERO loggers, ZERO injected clock calls, ZERO Proxy traps):**
 4. **Private WeakMap lookup:** `const record = sealedStoreGet(sealedStore, handle);` — if `undefined`, return `rejected("unknown_or_forged_handle")` (`Proxy` wrapping a real handle also fails `WeakMap.get` because Proxy identity !== target identity!).
